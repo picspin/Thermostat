@@ -2,6 +2,8 @@
 
 Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设、默认部位、ROI / Cinema 数值不因打包改变。本软件没有监管认证，不能当成治疗终点。
 
+面向用户的安装步骤和未签名提示以 `.github/workflows/windows-build.yml` 的 release body 为准。这里只记维护者决策，避免两处各写一份。
+
 ## 已定
 
 - Windows 发布形式是 zip，不是安装器。zip 里是 onedir 目录 `MR_Thermometry/`：`MR_Thermometry.exe` 旁边有 `_internal`。不要把 exe 单独拿出去。
@@ -22,7 +24,7 @@ Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设�
 
 ## SignPath 还没接上
 
-Foundation 还没有批准这个仓库，CI 里也没有 API token。在这之前 tag 仍然发布未签名 zip，说明里不要写成已经签名。SmartScreen 仍可能提示「Windows 已保护你的电脑」。
+Foundation 还没有批准这个仓库，CI 里也没有 API token。批准前 tag 仍发布，说明里不要写成已经签名。用户看到的提示写在 workflow 的 release body 里。
 
 批准之后：
 

@@ -1,3 +1,4 @@
+# ruff: noqa: F821, UP009
 # -*- mode: python ; coding: utf-8 -*-
 """Shared PyInstaller spec for the Windows and macOS release jobs.
 

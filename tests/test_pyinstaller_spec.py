@@ -15,6 +15,43 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "packaging" / "mr_thermometry.spec"
 WORKFLOW = ROOT / ".github" / "workflows" / "windows-build.yml"
 
+# Keyword names PyInstaller 6.22.3 reads in EXE.__init__ and COLLECT.__init__
+# (PyInstaller/building/api.py). Any other key is silently ignored, so a typo
+# in the spec would not fail a real build. The stubs below record whatever
+# they are given; these sets are what reject a misspelled key.
+_EXE_KWARGS_622 = frozenset({
+    "append_pkg",
+    "argv_emulation",
+    "bootloader_ignore_signals",
+    "codesign_identity",
+    "console",
+    "contents_directory",
+    "debug",
+    "disable_windowed_traceback",
+    "embed_manifest",
+    "entitlements_file",
+    "exclude_binaries",
+    "hide_console",
+    "icon",
+    "manifest",
+    "name",
+    "resources",
+    "runtime_tmpdir",
+    "strip",
+    "target_arch",
+    "uac_admin",
+    "uac_uiaccess",
+    "upx",
+    "upx_exclude",
+    "version",
+})
+_COLLECT_KWARGS_622 = frozenset({
+    "name",
+    "strip",
+    "upx",
+    "upx_exclude",
+})
+
 
 def _record(kind, recorded):
     def call(*args, **kwargs):
@@ -53,6 +90,15 @@ def _exec_spec(platform):
 
 def _by_kind(recorded, kind):
     return [item for item in recorded if item[0] == kind]
+
+
+def _assert_known_build_kwargs(recorded):
+    allowed = {"EXE": _EXE_KWARGS_622, "COLLECT": _COLLECT_KWARGS_622}
+    for kind, _args, kwargs in recorded:
+        if kind not in allowed:
+            continue
+        unknown = set(kwargs) - allowed[kind]
+        assert unknown == set(), f"{kind} has keys PyInstaller 6.22.3 ignores: {sorted(unknown)}"
 
 
 def test_checked_in_spec_is_not_ignored():
@@ -112,6 +158,7 @@ def _assert_shared_analysis(recorded):
 
 def test_windows_is_an_onedir_folder_with_internal_dir():
     recorded = _exec_spec("win32")
+    _assert_known_build_kwargs(recorded)
     exe_args, exe_kwargs = _assert_shared_analysis(recorded)[1:]
     assert exe_args[2] == []
     assert exe_kwargs["exclude_binaries"] is True
@@ -126,6 +173,7 @@ def test_windows_is_an_onedir_folder_with_internal_dir():
 
 def test_macos_stays_windowed_onefile_arm64():
     recorded = _exec_spec("darwin")
+    _assert_known_build_kwargs(recorded)
     exe_args, exe_kwargs = _assert_shared_analysis(recorded)[1:]
     assert exe_args[2] == "binaries"
     assert exe_args[3] == "datas"
@@ -148,5 +196,17 @@ def test_windows_zip_keeps_the_exe_next_to_internal():
     assert "dist/MR_Thermometry.exe" not in text
     assert "Compress-Archive -Path dist/MR_Thermometry " in text
     assert "_internal" in text
+
+
+def test_release_body_states_the_shipping_limits():
+    text = WORKFLOW.read_text(encoding="utf-8")
     assert "SignPath Foundation" in text
     assert "不能在 Intel Mac 上运行" in text
+    assert "MR_Thermometry-windows.zip" in text
+
+
+def test_release_doc_does_not_copy_the_user_facing_notes():
+    doc = (ROOT / "docs" / "release.md").read_text(encoding="utf-8")
+    assert "windows-build.yml" in doc
+    assert "release body" in doc
+    assert "Windows 已保护你的电脑" not in doc
