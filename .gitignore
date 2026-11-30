@@ -3,10 +3,13 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Desktop build artifacts — never commit exe, app, zip, dmg, build or dist
+# Desktop build artifacts — never commit exe, app, zip, dmg, build or dist.
+# PyInstaller writes a spec next to a one-off local build; ignore those.
+# packaging/mr_thermometry.spec is the checked-in command CI and local builds share.
 dist/
 build/
 *.spec
+!packaging/mr_thermometry.spec
 *.app
 *.dmg
 /MR_Thermometry-windows.zip

@@ -34,7 +34,10 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name MR_Thermometry --add-data "icon.png;." run.py
+          # The bundle shape lives in packaging/mr_thermometry.spec.
+          # With a spec on the command line, --onefile/--windowed/--name
+          # would be ignored, so they are not passed here. Still onefile.
+          pyinstaller --noconfirm packaging/mr_thermometry.spec
 
       - name: Smoke-test the executable
         shell: pwsh
@@ -118,21 +121,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Colon, not the Windows semicolon. --target-arch arm64 refuses a
-          # universal2 bundle. Do not pass a codesign identity.
-          # --onefile matches the Windows packager. An onedir .app splits
-          # cv2 between Frameworks and Resources, and that loader then
-          # recurses on import. --windowed still emits MR_Thermometry.app.
+          # The bundle shape lives in packaging/mr_thermometry.spec
+          # (onefile, windowed, arm64, com.picspin.mrthermometry).
+          # --target-arch and --osx-bundle-identifier would be ignored
+          # once a spec is given, so they are not passed here.
+          # Do not pass a codesign identity. An onedir .app splits cv2
+          # between Frameworks and Resources; that loader then recurses
+          # on import, so this job stays on onefile until that is fixed.
+          # console=False in the spec still emits MR_Thermometry.app.
           pyinstaller \
             --noconfirm \
             --clean \
-            --onefile \
-            --windowed \
-            --name MR_Thermometry \
-            --target-arch arm64 \
-            --osx-bundle-identifier com.picspin.mrthermometry \
-            --add-data "icon.png:." \
-            run.py
+            packaging/mr_thermometry.spec
           test -d dist/MR_Thermometry.app
 
       - name: Smoke-test the bundled executable
