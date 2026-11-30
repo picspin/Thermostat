@@ -1,8 +1,9 @@
-"""The checked-in spec is the v1.1 packager command, not a new bundle shape.
+"""The checked-in spec is the release bundle shape.
 
-PyInstaller is not installed in the test environment. The spec is exec'd
-with the same kind of namespace PyInstaller uses, and Analysis/EXE/BUNDLE
-only record their arguments.
+Windows is an onedir folder zipped for GitHub Releases. macOS stays
+windowed onefile arm64. PyInstaller is not installed here: the spec is
+exec'd with the same kind of namespace PyInstaller uses, and
+Analysis/EXE/BUNDLE/COLLECT only record their arguments.
 """
 
 import subprocess
@@ -91,40 +92,47 @@ def test_windows_and_macos_jobs_call_the_shared_spec():
     assert "--add-data" not in text
 
 
-def test_both_platforms_stay_windowed_onefile_with_the_icon():
-    for platform in ("win32", "darwin"):
-        recorded = _exec_spec(platform)
-        analysis = _by_kind(recorded, "Analysis")
-        exe = _by_kind(recorded, "EXE")
-        assert len(analysis) == 1
-        assert len(exe) == 1
-        assert _by_kind(recorded, "COLLECT") == []
-
-        scripts, kwargs = analysis[0][1], analysis[0][2]
-        assert scripts == ( [str(ROOT / "run.py")], )
-        assert kwargs["datas"] == [(str(ROOT / "icon.png"), ".")]
-        assert kwargs["binaries"] == []
-        assert kwargs["excludes"] == []
-
-        exe_args, exe_kwargs = exe[0][1], exe[0][2]
-        # onefile passes binaries and datas into EXE. onedir would COLLECT them.
-        assert exe_args[2] == "binaries"
-        assert exe_args[3] == "datas"
-        assert exe_kwargs["name"] == "MR_Thermometry"
-        assert exe_kwargs["console"] is False
-        assert exe_kwargs["codesign_identity"] is None
-        assert exe_kwargs["entitlements_file"] is None
-        assert "exclude_binaries" not in exe_kwargs
+def _assert_shared_analysis(recorded):
+    analysis = _by_kind(recorded, "Analysis")
+    exe = _by_kind(recorded, "EXE")
+    assert len(analysis) == 1
+    assert len(exe) == 1
+    scripts, kwargs = analysis[0][1], analysis[0][2]
+    assert scripts == ([str(ROOT / "run.py")],)
+    assert kwargs["datas"] == [(str(ROOT / "icon.png"), ".")]
+    assert kwargs["binaries"] == []
+    assert kwargs["excludes"] == []
+    exe_kwargs = exe[0][2]
+    assert exe_kwargs["name"] == "MR_Thermometry"
+    assert exe_kwargs["console"] is False
+    assert exe_kwargs["codesign_identity"] is None
+    assert exe_kwargs["entitlements_file"] is None
+    return exe[0]
 
 
-def test_only_macos_sets_arm64_and_the_bundle_identifier():
-    windows = _exec_spec("win32")
-    macos = _exec_spec("darwin")
+def test_windows_is_an_onedir_folder_with_internal_dir():
+    recorded = _exec_spec("win32")
+    exe_args, exe_kwargs = _assert_shared_analysis(recorded)[1:]
+    assert exe_args[2] == []
+    assert exe_kwargs["exclude_binaries"] is True
+    assert exe_kwargs["contents_directory"] == "_internal"
+    assert exe_kwargs["target_arch"] is None
+    assert _by_kind(recorded, "BUNDLE") == []
+    collect = _by_kind(recorded, "COLLECT")
+    assert len(collect) == 1
+    assert collect[0][1][:3] == ("EXE", "binaries", "datas")
+    assert collect[0][2]["name"] == "MR_Thermometry"
 
-    assert _by_kind(windows, "BUNDLE") == []
-    assert _by_kind(windows, "EXE")[0][2]["target_arch"] is None
 
-    bundle = _by_kind(macos, "BUNDLE")
+def test_macos_stays_windowed_onefile_arm64():
+    recorded = _exec_spec("darwin")
+    exe_args, exe_kwargs = _assert_shared_analysis(recorded)[1:]
+    assert exe_args[2] == "binaries"
+    assert exe_args[3] == "datas"
+    assert "exclude_binaries" not in exe_kwargs
+    assert exe_kwargs["target_arch"] == "arm64"
+    assert _by_kind(recorded, "COLLECT") == []
+    bundle = _by_kind(recorded, "BUNDLE")
     assert len(bundle) == 1
     assert bundle[0][1] == ("EXE",)
     assert bundle[0][2] == {
@@ -132,4 +140,13 @@ def test_only_macos_sets_arm64_and_the_bundle_identifier():
         "icon": None,
         "bundle_identifier": "com.picspin.mrthermometry",
     }
-    assert _by_kind(macos, "EXE")[0][2]["target_arch"] == "arm64"
+
+
+def test_windows_zip_keeps_the_exe_next_to_internal():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "dist/MR_Thermometry/MR_Thermometry.exe" in text
+    assert "dist/MR_Thermometry.exe" not in text
+    assert "Compress-Archive -Path dist/MR_Thermometry " in text
+    assert "_internal" in text
+    assert "SignPath Foundation" in text
+    assert "不能在 Intel Mac 上运行" in text

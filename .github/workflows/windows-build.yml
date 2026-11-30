@@ -36,17 +36,22 @@ jobs:
         run: |
           # The bundle shape lives in packaging/mr_thermometry.spec.
           # With a spec on the command line, --onefile/--windowed/--name
-          # would be ignored, so they are not passed here. Still onefile.
+          # would be ignored, so they are not passed here.
+          # Windows is onedir: dist/MR_Thermometry/MR_Thermometry.exe
+          # next to _internal. macOS is selected inside the spec.
           pyinstaller --noconfirm packaging/mr_thermometry.spec
 
       - name: Smoke-test the executable
         shell: pwsh
         run: |
-          $exe = Join-Path (Get-Location) "dist/MR_Thermometry.exe"
+          $dir = Join-Path (Get-Location) "dist/MR_Thermometry"
+          $exe = Join-Path $dir "MR_Thermometry.exe"
+          $internal = Join-Path $dir "_internal"
           if (-not (Test-Path $exe)) { throw "Build did not produce $exe" }
+          if (-not (Test-Path $internal)) { throw "Onedir build is missing $internal" }
           $proc = Start-Process -FilePath $exe -PassThru
-          # The onefile bundle is about 170 MB, so extraction can take a
-          # while. Fail only if the process dies before 90 seconds.
+          # Onedir does not unpack on launch. Fail only if the process
+          # dies before 90 seconds; importing Qt can still be slow.
           $deadline = (Get-Date).AddSeconds(90)
           do {
             Start-Sleep -Seconds 3
@@ -61,9 +66,11 @@ jobs:
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Package as zip
+      - name: Package the onedir folder as zip
+        shell: pwsh
         run: |
-          Compress-Archive -Path dist/MR_Thermometry.exe -DestinationPath MR_Thermometry-windows.zip
+          # The zip root is the folder. Users must keep the exe next to _internal.
+          Compress-Archive -Path dist/MR_Thermometry -DestinationPath MR_Thermometry-windows.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -121,8 +128,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The bundle shape lives in packaging/mr_thermometry.spec
-          # (onefile, windowed, arm64, com.picspin.mrthermometry).
+          # The bundle shape lives in packaging/mr_thermometry.spec.
+          # On macOS that is onefile, windowed, arm64,
+          # com.picspin.mrthermometry. Windows is onedir in the same file.
           # --target-arch and --osx-bundle-identifier would be ignored
           # once a spec is given, so they are not passed here.
           # Do not pass a codesign identity. An onedir .app splits cv2
@@ -236,6 +244,9 @@ jobs:
             echo "Refusing tag '${GITHUB_REF_NAME}'. Only vMAJOR.MINOR.PATCH publishes a release."
             exit 1
           fi
+          # v1.1.1, v1.2.0, and every other vMAJOR.MINOR.PATCH tag publish.
+          # Signing is not required yet: SignPath Foundation is the chosen
+          # Windows path, and this repo has no API token.
           test -f MR_Thermometry-windows.zip
           test -f MR_Thermometry-macos-arm64.dmg
           echo "Publishing Windows zip and arm64 DMG together for ${GITHUB_REF_NAME}."
@@ -253,7 +264,7 @@ jobs:
             ## 重要说明
 
             - ⚠️ **本版本没有监管认证，不能当成治疗终点。**
-            - Windows 构建产物未签名。首次运行 `MR_Thermometry.exe` 时，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。这是未签名下载文件的系统行为，不是安装失败。
+            - Windows zip 未签名。签名将走 SignPath Foundation（私钥不在本仓库）；获批前这次发布仍是未签名文件。首次运行 `MR_Thermometry.exe` 时，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。这是未签名下载文件的系统行为，不是安装失败，也不表示已经签名。
             - macOS DMG（`MR_Thermometry-macos-arm64.dmg`）未签名，也没有公证。第一次打开会被 Gatekeeper 拦住。这不是安装失败。该包只含 Apple Silicon arm64，不是通用二进制，不能在 Intel Mac 上运行。
 
             ## 安装与使用
@@ -261,7 +272,8 @@ jobs:
             ### Windows
 
             1. 下载 `MR_Thermometry-windows.zip`
-            2. 解压后运行 `MR_Thermometry.exe`
+            2. 解压整个 `MR_Thermometry` 目录，运行里面的 `MR_Thermometry.exe`
+            3. 不要把 exe 单独拷走。它依赖同一目录下的 `_internal`
 
             ### macOS（Apple Silicon / arm64）
 
@@ -270,10 +282,10 @@ jobs:
 
             ### 加载数据
 
-            主窗口没有 “Batch Load DICOM Files”。
+            主窗口没有 “Batch Load DICOM Files”，也没有四个 Real / Imaginary 单张按钮。
 
-            - 两帧温度：在 **Two-frame temperature** 里用 **Load 1st Real DICOM**、**Load 1st Imaginary DICOM**、**Load 2nd Real DICOM**、**Load 2nd Imaginary DICOM**。需要 B0 时再点 **Load B0 Map DICOM**，然后点 **Calculate Temperature Change**。
-            - 序列：在 **Sequence** 里点 **Load DICOM Sequence**（**File → Load → Load DICOM Sequence** 和 **Batch → Load Folders** 是同一个入口）。在 “Select DICOM Folders” 窗口里点 **Add Folder**。运动校正部位用 **Body part:**，选项是 Abdomen、Head、Joint。
+            - 两帧温度：在 **Two-frame temperature** 里点 **Load Baseline Sequence** 和 **Load Sequence**。需要 B0 时再点 **Load B0 Map DICOM**，然后点 **Calculate Temperature Change**。
+            - 序列：菜单 **File → Load → Load Sequence** 和 **Batch → Load Sequence** 与主窗口的 **Load Sequence** 是同一个入口。运动校正部位用 **Body part:**，选项是 Abdomen、Head、Joint。
 
             下面是本标签相对上一标签的自动变更记录。
         env:
