@@ -666,8 +666,9 @@ class ThermometryController:
             frame_count = max(len(result.real_sources), len(result.imag_sources))
             if frame_count > 1:
                 result.notes.append(
-                    "Baseline keeps a single frame. "
-                    f"{frame_count} frames were read; later frames were not loaded."
+                    ("baseline",
+                     "Baseline keeps a single frame. "
+                     f"{frame_count} frames were read; later frames were not loaded.")
                 )
                 result.real_sources = list(result.real_sources[:1])
                 result.imag_sources = list(result.imag_sources[:1])
@@ -679,8 +680,13 @@ class ThermometryController:
             self.view.update_status(
                 "Skipped unreadable: " + ", ".join(result.skipped)
             )
-        for note in result.notes:
-            self.view.update_status("Loaded data type: " + note)
+        for kind, message in result.notes:
+            if kind == "family":
+                self.view.update_status("Loaded data type: " + message)
+            elif kind == "baseline":
+                self.view.update_status(message)
+            else:
+                self.view.update_status("Skipped: " + message)
         if (
             not result.real_sources
             and not result.imag_sources
@@ -808,13 +814,22 @@ def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False, famil
         missing.append("real")
     if imag_count <= 0:
         missing.append("imag")
+    usable = real_count == imag_count and real_count >= 1 and (
+        not cinema or real_count >= 2
+    )
     if missing:
         text += " (missing: " + ", ".join(missing) + ")"
         text += "; not usable for temperature"
     elif cinema:
-        text += " for Cinema feature; usable for temperature"
-    else:
+        text += " for Cinema feature"
+        if usable:
+            text += "; usable for temperature"
+        else:
+            text += "; temperature needs at least 2 balanced frames"
+    elif usable:
         text += "; usable for temperature"
+    else:
+        text += "; temperature mismatched real/imag count"
     return text
 
 

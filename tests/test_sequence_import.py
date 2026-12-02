@@ -848,3 +848,47 @@ def test_baseline_keeps_one_frame_and_reload_is_idempotent(tmp_path):
     )
     assert sequence_maps is not None and len(sequence_maps) == 2
     assert all(frame is not None and np.isfinite(frame).any() for frame in sequence_maps)
+
+
+def test_signed_batch_applies_one_mapping_even_when_later_frames_are_unsigned(tmp_path):
+    folder = Path(tmp_path)
+    # Baseline has negative phase codes (-1800 → signed mapping).
+    _write_dicom(
+        folder / "mag_baseline.dcm",
+        _constant(15, shape=(2, 2)),
+        complex_component="MAGNITUDE",
+        acquisition_time="100000",
+    )
+    _write_dicom(
+        folder / "phase_baseline.dcm",
+        np.array([[-1800, 0], [1800, -2048]], dtype=np.int16),
+        complex_component="PHASE",
+        acquisition_time="100000",
+    )
+    # Later frame is all non-negative (2048 → unsigned mapping if alone).
+    _write_dicom(
+        folder / "mag_late.dcm",
+        _constant(15, shape=(2, 2)),
+        complex_component="MAGNITUDE",
+        acquisition_time="100200",
+    )
+    _write_dicom(
+        folder / "phase_late.dcm",
+        np.array([[2000, 0], [1500, 2047]], dtype=np.uint16),
+        complex_component="PHASE",
+        acquisition_time="100200",
+    )
+    controller = _controller()
+    controller.batch_load_dicom([str(folder)])
+    assert controller.view.errors == []
+    # Both frames must use the same mapping so the -pi offset cancels.
+    phase0 = np.angle(controller.model.real1 + 1j * controller.model.imag1)
+    phase1 = np.angle(controller.model.real2 + 1j * controller.model.imag2)
+    # Signed mapping: -1800 / 2048 * pi ≈ -2.76  vs unsigned: 2048/4095*2pi-pi ≈ 0
+    assert np.allclose(phase0[0, 0], -1800 / 2048.0 * np.pi)
+    # If the second frame were mapped unsigned the value would be near 0:
+    assert not np.allclose(phase1[0, 0], 0.0, atol=0.3)
+    assert controller.model.calculate_temperature(37.0) is True
+    assert np.isfinite(controller.model.temperature_map).any()
+    # Temperature must be in a plausible PRF range (not ~half-cycle error).
+    assert np.max(np.abs(controller.model.temperature_change)) < 10.0
