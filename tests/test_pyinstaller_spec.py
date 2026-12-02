@@ -242,7 +242,7 @@ def _job_fields(text, name):
 
 def test_signpath_runs_only_on_a_version_tag():
     text = WORKFLOW.read_text(encoding="utf-8")
-    sign = _job_fields(text, "sign-windows")
+    sign = _job_fields(text, "package-windows")
     assert sign["if"] == "startsWith(github.ref, 'refs/tags/v')"
     assert sign["timeout-minutes"] == "390"
     assert "secrets.SIGNPATH_API_TOKEN" in text
@@ -250,12 +250,27 @@ def test_signpath_runs_only_on_a_version_tag():
     assert "vars.SIGNPATH_PROJECT_SLUG" in text
     assert "signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b" in text
     assert "signtool" in text and "verify /pa /tw" in text
-    assert "needs: [sign-windows, build-macos]" in text
-    assert "name: MR_Thermometry-windows-signed" in text
+    assert "needs: [package-windows, build-macos]" in text
+    assert "name: MR_Thermometry-windows-release" in text
     config = (ROOT / ".signpath" / "artifact-configuration.xml").read_text(encoding="utf-8")
     assert 'path="MR_Thermometry.exe"' in config
     assert "<authenticode-sign/>" in config
     assert "api-token: ${{ secrets.SIGNPATH_API_TOKEN }}" in text
+
+
+def test_unsigned_release_is_allowed_only_when_signpath_is_wholly_unset():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    # Signing steps run only when all three settings are present, so a
+    # configured SignPath that fails still fails the job (no fallback).
+    assert text.count("if: steps.detect.outputs.configured == 'true'") == 3
+    assert "signed: ${{ steps.detect.outputs.configured }}" in text
+    # None set -> unsigned with a visible warning; some set -> hard failure.
+    assert "$missing.Count -eq 3" in text
+    assert "::warning title=Unsigned Windows package" in text
+    assert "SignPath is only partly configured" in text
+    # The release body must say which kind of Windows package it ships.
+    assert "needs.package-windows.outputs.signed == 'true'" in text
+    assert "未签名" in text and "仍要运行" in text
 
 
 def test_release_doc_does_not_copy_the_user_facing_notes():

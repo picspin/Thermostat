@@ -39,7 +39,7 @@ MR热统计系统是一个用于磁共振成像（MRI）热图分析的Python应
 - Python 3.7+
 - 操作系统：Windows, macOS 或 Linux
 
-从 GitHub Release 下载的是 `MR_Thermometry-windows.zip`，不是单个 exe。解压整个 `MR_Thermometry` 目录后运行里面的 `MR_Thermometry.exe`，不要把 exe 单独拷走（它依赖同一目录下的 `_internal`）。这个 exe 由 SignPath Foundation 签名。第一次打开时 Windows SmartScreen 仍可能提示“Windows 已保护你的电脑”，直到签名信誉积累起来。这不是安装失败。v1.1.0 及更早的包没有这段签名。
+从 GitHub Release 下载的是 `MR_Thermometry-windows.zip`，不是单个 exe。解压整个 `MR_Thermometry` 目录后运行里面的 `MR_Thermometry.exe`，不要把 exe 单独拷走（它依赖同一目录下的 `_internal`）。目前的 Windows 包没有代码签名。第一次打开时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”或“未知发布者”。这不是安装失败，也不代表文件被改动：点“更多信息”，再点“仍要运行”即可。如果电脑由医院或公司 IT 管理，可能需要请 IT 放行。我们计划在符合条件后通过 SignPath 为 Windows 包签名，签名上线后会在 Release 说明里注明。
 
 ## 安装步骤
 
