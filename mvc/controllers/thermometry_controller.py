@@ -191,7 +191,7 @@ class ThermometryController:
         registration that the user did not cancel uses the same accept and
         fallback rules as ``calculate_temperature``.
         """
-        if getattr(self.view, "sequence_busy", False):
+        if self.view.sequence_busy:
             self.view.show_error(
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before calculating a temperature."
@@ -644,7 +644,7 @@ class ThermometryController:
         and the next volume as the comparison.  Cinema keeps every sequence
         frame, time-sorted, and its first frame is the reference.
         """
-        if getattr(self.view, "sequence_busy", False):
+        if self.view.sequence_busy:
             self.view.show_error(
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before loading another sequence."

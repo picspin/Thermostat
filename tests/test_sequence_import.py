@@ -22,6 +22,7 @@ class _View:
         self.frame_counts = None
         self.all_real_files = []
         self.all_imag_files = []
+        self.sequence_busy = False
         self.baseline_real_files = []
         self.baseline_imag_files = []
         self.header = ""

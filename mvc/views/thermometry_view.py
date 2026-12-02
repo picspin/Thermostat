@@ -142,6 +142,7 @@ class ThermometryView(QMainWindow):
         # baseline lists when the user imported a separate reference.
         self.all_real_files = []
         self.all_imag_files = []
+        self.sequence_busy = False
         self.baseline_real_files = []
         self.baseline_imag_files = []
         self.import_role = "sequence"
@@ -950,7 +951,7 @@ class ThermometryView(QMainWindow):
 
     def _choose_sequence_import(self, role):
         """Pick files or folders for the baseline or the sequence."""
-        if getattr(self, "sequence_busy", False):
+        if self.sequence_busy:
             self.show_error(
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before loading another sequence."
