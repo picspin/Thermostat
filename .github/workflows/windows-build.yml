@@ -15,6 +15,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      unsigned-exe-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -34,16 +36,24 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --name MR_Thermometry --add-data "icon.png;." run.py
+          # The bundle shape lives in packaging/mr_thermometry.spec.
+          # With a spec on the command line, --onefile/--windowed/--name
+          # would be ignored, so they are not passed here.
+          # Windows is onedir: dist/MR_Thermometry/MR_Thermometry.exe
+          # next to _internal. macOS is selected inside the spec.
+          pyinstaller --noconfirm packaging/mr_thermometry.spec
 
       - name: Smoke-test the executable
         shell: pwsh
         run: |
-          $exe = Join-Path (Get-Location) "dist/MR_Thermometry.exe"
+          $dir = Join-Path (Get-Location) "dist/MR_Thermometry"
+          $exe = Join-Path $dir "MR_Thermometry.exe"
+          $internal = Join-Path $dir "_internal"
           if (-not (Test-Path $exe)) { throw "Build did not produce $exe" }
+          if (-not (Test-Path $internal)) { throw "Onedir build is missing $internal" }
           $proc = Start-Process -FilePath $exe -PassThru
-          # The onefile bundle is about 170 MB, so extraction can take a
-          # while. Fail only if the process dies before 90 seconds.
+          # Onedir does not unpack on launch. Fail only if the process
+          # dies before 90 seconds; importing Qt can still be slow.
           $deadline = (Get-Date).AddSeconds(90)
           do {
             Start-Sleep -Seconds 3
@@ -58,9 +68,11 @@ jobs:
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Package as zip
+      - name: Package the onedir folder as zip
+        shell: pwsh
         run: |
-          Compress-Archive -Path dist/MR_Thermometry.exe -DestinationPath MR_Thermometry-windows.zip
+          # The zip root is the folder. Users must keep the exe next to _internal.
+          Compress-Archive -Path dist/MR_Thermometry -DestinationPath MR_Thermometry-windows.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -68,6 +80,18 @@ jobs:
           name: MR_Thermometry-windows
           path: MR_Thermometry-windows.zip
           retention-days: 30
+
+      # SignPath reads this GitHub artifact. upload-artifact wraps the exe
+      # in a zip, which is what .signpath/artifact-configuration.xml describes.
+      # Pull requests upload it and stop. Only a version tag submits it.
+      - name: Upload unsigned exe for SignPath
+        id: upload-unsigned-exe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MR_Thermometry-exe-unsigned
+          path: dist/MR_Thermometry/MR_Thermometry.exe
+          if-no-files-found: error
+          retention-days: 5
 
   # Same workflow as the Windows job so a tag push cannot start two
   # releases. Pull requests only upload artifacts; the release job below
@@ -118,21 +142,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Colon, not the Windows semicolon. --target-arch arm64 refuses a
-          # universal2 bundle. Do not pass a codesign identity.
-          # --onefile matches the Windows packager. An onedir .app splits
-          # cv2 between Frameworks and Resources, and that loader then
-          # recurses on import. --windowed still emits MR_Thermometry.app.
+          # The bundle shape lives in packaging/mr_thermometry.spec.
+          # On macOS that is onefile, windowed, arm64,
+          # com.picspin.mrthermometry. Windows is onedir in the same file.
+          # --target-arch and --osx-bundle-identifier would be ignored
+          # once a spec is given, so they are not passed here.
+          # Do not pass a codesign identity. An onedir .app splits cv2
+          # between Frameworks and Resources; that loader then recurses
+          # on import, so this job stays on onefile until that is fixed.
+          # console=False in the spec still emits MR_Thermometry.app.
           pyinstaller \
             --noconfirm \
             --clean \
-            --onefile \
-            --windowed \
-            --name MR_Thermometry \
-            --target-arch arm64 \
-            --osx-bundle-identifier com.picspin.mrthermometry \
-            --add-data "icon.png:." \
-            run.py
+            packaging/mr_thermometry.spec
           test -d dist/MR_Thermometry.app
 
       - name: Smoke-test the bundled executable
@@ -212,8 +234,98 @@ jobs:
           path: MR_Thermometry-macos-arm64.dmg
           retention-days: 30
 
+  # Tag only. Pull requests skip this job, so they never read the token.
+  # A missing secret fails the tag before an unsigned zip is published.
+  sign-windows:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 390
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require SignPath settings
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            $missing += "secret SIGNPATH_API_TOKEN"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            $missing += "variable SIGNPATH_ORGANIZATION_ID"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) {
+            $missing += "variable SIGNPATH_PROJECT_SLUG"
+          }
+          if ($missing.Count -gt 0) {
+            throw ("SignPath approved this repository, but GitHub Actions is missing: " +
+              ($missing -join ", ") +
+              ". Copy them from the SignPath dashboard. Do not commit the token.")
+          }
+
+      - name: Submit the exe to SignPath
+        id: sign
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'windows-exe' }}
+          github-artifact-id: ${{ needs.build.outputs.unsigned-exe-artifact-id }}
+          wait-for-completion: true
+          # Release policies often wait for a person to approve the request.
+          wait-for-completion-timeout-in-seconds: "20700"
+          output-artifact-directory: ${{ runner.temp }}/signed-exe
+
+      - name: Verify the signature and put the exe back in the zip
+        shell: pwsh
+        run: |
+          $signedRoot = Join-Path $env:RUNNER_TEMP "signed-exe"
+          $signed = @(Get-ChildItem -Path $signedRoot -Recurse -Filter MR_Thermometry.exe -File)
+          if ($signed.Count -lt 1) { throw "SignPath did not return MR_Thermometry.exe" }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe was not found on the runner" }
+          & $signtool.FullName verify /pa /tw $signed[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify /pa /tw failed" }
+
+      - name: Download the unsigned onedir zip
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: MR_Thermometry-windows
+
+      - name: Replace the exe and keep _internal beside it
+        shell: pwsh
+        run: |
+          $signedRoot = Join-Path $env:RUNNER_TEMP "signed-exe"
+          $signed = @(Get-ChildItem -Path $signedRoot -Recurse -Filter MR_Thermometry.exe -File)
+          if (Test-Path unpacked) { Remove-Item -Recurse -Force unpacked }
+          Expand-Archive -Path MR_Thermometry-windows.zip -DestinationPath unpacked
+          $dest = Join-Path (Get-Location) "unpacked\MR_Thermometry\MR_Thermometry.exe"
+          $internal = Join-Path (Get-Location) "unpacked\MR_Thermometry\_internal"
+          if (-not (Test-Path $dest)) { throw "unsigned zip is missing $dest" }
+          if (-not (Test-Path $internal)) { throw "unsigned zip is missing $internal" }
+          Copy-Item $signed[0].FullName $dest -Force
+          Compress-Archive -Path unpacked\MR_Thermometry -DestinationPath MR_Thermometry-windows.zip -Force
+
+      - name: Upload the signed zip
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MR_Thermometry-windows-signed
+          path: MR_Thermometry-windows.zip
+          if-no-files-found: error
+          retention-days: 30
+
   release:
-    needs: [build, build-macos]
+    needs: [sign-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -222,7 +334,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: MR_Thermometry-windows
+          name: MR_Thermometry-windows-signed
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -236,6 +348,9 @@ jobs:
             echo "Refusing tag '${GITHUB_REF_NAME}'. Only vMAJOR.MINOR.PATCH publishes a release."
             exit 1
           fi
+          # v1.1.1, v1.2.0, and every other vMAJOR.MINOR.PATCH tag publish.
+          # The Windows zip here already contains the SignPath-signed exe.
+          # This step does not read the API token.
           test -f MR_Thermometry-windows.zip
           test -f MR_Thermometry-macos-arm64.dmg
           echo "Publishing Windows zip and arm64 DMG together for ${GITHUB_REF_NAME}."
@@ -253,7 +368,7 @@ jobs:
             ## 重要说明
 
             - ⚠️ **本版本没有监管认证，不能当成治疗终点。**
-            - Windows 构建产物未签名。首次运行 `MR_Thermometry.exe` 时，Windows SmartScreen 可能提示“Windows 已保护你的电脑”。这是未签名下载文件的系统行为，不是安装失败。
+            - Windows zip 里的 `MR_Thermometry.exe` 由 SignPath Foundation 签名，私钥不在本仓库。`_internal` 里的依赖没有单独签名。首次运行时 SmartScreen 仍可能提示“Windows 已保护你的电脑”，直到签名信誉积累起来。这不是安装失败。
             - macOS DMG（`MR_Thermometry-macos-arm64.dmg`）未签名，也没有公证。第一次打开会被 Gatekeeper 拦住。这不是安装失败。该包只含 Apple Silicon arm64，不是通用二进制，不能在 Intel Mac 上运行。
 
             ## 安装与使用
@@ -261,7 +376,8 @@ jobs:
             ### Windows
 
             1. 下载 `MR_Thermometry-windows.zip`
-            2. 解压后运行 `MR_Thermometry.exe`
+            2. 解压整个 `MR_Thermometry` 目录，运行里面的 `MR_Thermometry.exe`
+            3. 不要把 exe 单独拷走。它依赖同一目录下的 `_internal`
 
             ### macOS（Apple Silicon / arm64）
 
@@ -270,10 +386,10 @@ jobs:
 
             ### 加载数据
 
-            主窗口没有 “Batch Load DICOM Files”。
+            主窗口没有 “Batch Load DICOM Files”，也没有四个 Real / Imaginary 单张按钮。
 
-            - 两帧温度：在 **Two-frame temperature** 里用 **Load 1st Real DICOM**、**Load 1st Imaginary DICOM**、**Load 2nd Real DICOM**、**Load 2nd Imaginary DICOM**。需要 B0 时再点 **Load B0 Map DICOM**，然后点 **Calculate Temperature Change**。
-            - 序列：在 **Sequence** 里点 **Load DICOM Sequence**（**File → Load → Load DICOM Sequence** 和 **Batch → Load Folders** 是同一个入口）。在 “Select DICOM Folders” 窗口里点 **Add Folder**。运动校正部位用 **Body part:**，选项是 Abdomen、Head、Joint。
+            - 两帧温度：在 **Two-frame temperature** 里点 **Load Baseline Sequence** 和 **Load Sequence**。需要 B0 时再点 **Load B0 Map DICOM**，然后点 **Calculate Temperature Change**。
+            - 序列：菜单 **File → Load → Load Sequence** 和 **Batch → Load Sequence** 与主窗口的 **Load Sequence** 是同一个入口。运动校正部位用 **Body part:**，选项是 Abdomen、Head、Joint。
 
             下面是本标签相对上一标签的自动变更记录。
         env:
