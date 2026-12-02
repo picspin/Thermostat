@@ -7,7 +7,7 @@ Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设�
 ## 已定
 
 - Windows 发布形式是 zip，不是安装器。zip 里是 onedir 目录 `MR_Thermometry/`：`MR_Thermometry.exe` 旁边有 `_internal`。不要把 exe 单独拿出去。
-- Windows 签名先不接进 CI。路径用 [SignPath Foundation](https://signpath.org/)（开源项目免费；私钥在对方 HSM，不进本仓库）。不用 Azure Artifact Signing，也不买 OV/EV 证书。
+- Windows 签名目前没有配好，现阶段发未签名的 zip。计划的路径是 [SignPath Foundation](https://signpath.org/)（开源项目免费；私钥在对方 HSM，不进本仓库），获批后再配 secret 和变量即可，不用改 workflow。不用 Azure Artifact Signing，也不买 OV/EV 证书。
 - macOS 只出 Apple Silicon arm64 DMG，不出 Intel，也不出 universal2。arm64 暂保持未签名、未公证的 onefile `.app`。onedir `.app` 会把 cv2 拆开，导入时递归，所以现在不改 onedir，也不做公证。
 - `v1.1.1` 到 `v1.2.x` 的每个 `vMAJOR.MINOR.PATCH` tag 都发 GitHub Release。workflow 对所有这种 tag 发布，不只有 `v1.2.0`。PR 不打 tag，也不接触签名密钥。
 
@@ -16,7 +16,7 @@ Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设�
 1. 要发布的提交在 `main` 上。
 2. 打 tag 并推送，例如 `v1.1.1`。只接受 `v<数字>.<数字>.<数字>`。
 3. `.github/workflows/windows-build.yml` 的 release job 要同时拿到 Windows zip 和 arm64 DMG 才发布。缺一边就拒绝。
-4. Release 说明保留「不能当成治疗终点」，并写明 Windows exe 由 SignPath Foundation 签名、macOS 仍未签名也未公证。面向用户的原句以 workflow 的 release body 为准。
+4. Release 说明保留「不能当成治疗终点」，并写明 Windows 包是否已签名（SignPath 三项设置都配好才签名，否则标为未签名）、macOS 仍未签名也未公证。面向用户的原句以 workflow 的 release body 为准。
 
 ## 回滚
 
@@ -24,7 +24,7 @@ Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设�
 
 ## SignPath
 
-Foundation 已批准本仓库。签名 job 在 `.github/workflows/windows-build.yml` 里，只在 `v*` tag 上运行。PR 不读 token。缺下面任何一项时，tag 失败，不会发出未签名的 zip。
+Foundation 尚未批准本仓库（申请需要公开的使用信誉材料）。`package-windows` job 在 `.github/workflows/windows-build.yml` 里，只在 `v*` tag 上运行，PR 不读 token。它看下面三项（`SIGNPATH_API_TOKEN`、`SIGNPATH_ORGANIZATION_ID`、`SIGNPATH_PROJECT_SLUG`）：三项都没有时，发布未签名的 zip，并在 Actions 日志里给出警告、在 Release 说明里标明未签名；三项都有时才签名，签名或验签失败则 tag 失败，不会退回未签名；只配了一部分时也会失败。
 
 在仓库 Settings → Secrets and variables → Actions 里添加（值来自 SignPath 控制台，不要写进 git）：
 
