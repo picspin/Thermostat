@@ -26,9 +26,15 @@ ACQUISITION_DATETIME_TAG = (0x0008, 0x002A)
 # Dividing by 4095 maps code 4095 to exactly +π.  A vendor rescale of 2π/4096
 # maps 4095 to just under +π (about 0.00077 rad less).  That difference is
 # negligible for PRF temperature, and 4096 is not itself a stored code, so
-# the unsigned map uses 4095 on purpose.  Signed codes (−2048…2047) are
-# rejected rather than guessed.
+# the unsigned map uses 4095 on purpose.
+# Signed 12-bit codes (−2048…2047), including ranges such as −1800…1800 with
+# no Rescale Slope, use code * π / 2048 so −2048 is −π.  That is not
+# deci-degrees and not raw radians.  Integers outside that signed range are
+# still rejected.
 _PHASE_CODE_MAX = 4095.0
+_SIGNED_PHASE_MIN = -2048.0
+_SIGNED_PHASE_MAX = 2047.0
+_SIGNED_PHASE_SPAN = 2048.0
 _RADIAN_LIMIT = float(np.pi) + 1e-3
 _COMPONENT_TOKENS = (
     ("PHASE", "phase"),
@@ -101,6 +107,14 @@ class ImportResult:
     skipped: list = field(default_factory=list)
     missing: list = field(default_factory=list)
     problems: list = field(default_factory=list)
+    # Notes are logged.  They do not block an import that already has a pair.
+    # Each note is a ``(kind, message)`` pair.  ``kind`` is one of:
+    #   "family"   – complex-family choice (real/imaginary vs magnitude/phase)
+    #   "baseline" – baseline keeps a single frame
+    #   "skip"     – unrecognised file that was not used
+    notes: list = field(default_factory=list)
+    # ``real_imaginary`` or ``magnitude_phase`` once a family is chosen.
+    family: str = ""
 
 
 @dataclass
@@ -149,8 +163,11 @@ def import_sequences(paths, component_pair=None):
         description = getattr(dataset, "SeriesDescription", "") or ""
         kind = _classify_dicom(image_type, component, filename, description)
         if kind is None:
-            result.problems.append(
-                _unrecognized_message(os.path.basename(str(path)), image_type, component)
+            # Logged, and promoted to a hard problem only when nothing usable
+            # was found.  A localizer or plain IMAGE next to a real pair must
+            # not block temperature or Cinema.
+            result.notes.append(
+                ("skip", _unrecognized_message(os.path.basename(str(path)), image_type, component))
             )
             continue
         if kind == "b0":
@@ -167,8 +184,11 @@ def import_sequences(paths, component_pair=None):
                 component=component,
             )
         )
-    real_paths, imag_paths, problems = _dicom_sources(dicom_items)
+    real_paths, imag_paths, problems, notes, family = _dicom_sources(dicom_items)
     result.problems.extend(problems)
+    result.notes.extend(notes)
+    if family:
+        result.family = family
     if loose:
         paired_real, paired_imag, problems = _pair_loose_nifti(loose, component_pair)
         result.problems.extend(problems)
@@ -183,13 +203,38 @@ def import_sequences(paths, component_pair=None):
             "selected together. They were not combined into one time series. "
             "Import one source at a time."
         )
-        return result
+        return _finish_import(result)
+    if not result.family and (nifti_real or nifti_imag):
+        result.family = _nifti_family(nifti_real, nifti_imag, loose, component_pair)
     result.real_sources = nifti_real + real_paths
     result.imag_sources = nifti_imag + imag_paths
+    return _finish_import(result)
+
+
+def _finish_import(result):
+    """Turn leftover notes into problems when the import produced nothing."""
+
+    if result.real_sources or result.imag_sources or result.b0_paths:
+        return result
+    if result.notes:
+        result.problems.extend(msg for _, msg in result.notes)
+        result.notes = []
     return result
 
 
-def phase_to_radians(pixels, dataset, filename):
+def _nifti_family(nifti_real, nifti_imag, loose, component_pair):
+    kinds = {item.get("kind") for item in loose}
+    # Same preference as DICOM: a real/imaginary name wins over magnitude/phase.
+    if kinds & {"real", "imaginary"}:
+        return "real_imaginary"
+    if kinds & {"magnitude", "phase"} or component_pair == "magnitude_phase":
+        return "magnitude_phase"
+    if nifti_real or nifti_imag:
+        return "real_imaginary"
+    return ""
+
+
+def phase_to_radians(pixels, dataset, filename, force_signed=None):
     """Phase in radians.  Raw integer codes are not left as radians.
 
     A Rescale Slope / Intercept other than 1 and 0 is applied and then
@@ -200,8 +245,16 @@ def phase_to_radians(pixels, dataset, filename):
     map with ``code / 4095 * 2π − π``, so 0 → −π and 4095 → +π.  This is not
     the vendor ``2π/4096`` rescale: that one puts code 4095 about 0.00077 rad
     under +π.  The difference does not matter for PRF temperature.  Signed
-    12-bit codes (−2048…2047) are not mapped.  Floats already inside
-    [−π, π] are kept.
+    12-bit codes (−2048…2047), including an observed span such as −1800…1800,
+    map with ``code * π / 2048``, so −2048 → −π.  That scale is not
+    deci-degrees.  Floats already inside [−π, π] are kept.  Integers outside
+    both code ranges are rejected.
+
+    ``force_signed`` is True or False when the caller already knows which
+    mapping to use (e.g. decided from a batch of phase files).  ``None``
+    auto-detects from the value range — this is correct for single-file
+    calls but wrong for magnitude/phase sequences where one frame may have
+    negative codes and another may not.
     """
 
     values = np.asarray(pixels, dtype=float)
@@ -223,12 +276,34 @@ def phase_to_radians(pixels, dataset, filename):
             return values
         low = float(np.min(values))
         high = float(np.max(values))
+        if force_signed:
+            if low < _SIGNED_PHASE_MIN or high > _SIGNED_PHASE_MAX:
+                raise ValueError(
+                    f"{filename}: phase codes {low:g}..{high:g} are outside the "
+                    "signed 12-bit range [-2048, 2047] required for this batch."
+                )
+            return values * (np.pi / _SIGNED_PHASE_SPAN)
+        if force_signed is False:
+            if high <= _PHASE_CODE_MAX and high > np.pi:
+                return (values / _PHASE_CODE_MAX) * (2.0 * np.pi) - np.pi
+            raise ValueError(
+                f"{filename}: phase codes {low:g}..{high:g} are outside the "
+                "unsigned range [0, 4095] required for this batch."
+            )
         if low >= 0.0 and high <= _PHASE_CODE_MAX and high > np.pi:
             return (values / _PHASE_CODE_MAX) * (2.0 * np.pi) - np.pi
+        if (
+            low < 0.0
+            and low >= _SIGNED_PHASE_MIN
+            and high <= _SIGNED_PHASE_MAX
+            and max(abs(low), abs(high)) > np.pi
+        ):
+            return values * (np.pi / _SIGNED_PHASE_SPAN)
         raise ValueError(
             f"{filename}: phase codes {low:g}..{high:g} are integers and have "
-            "no Rescale Slope/Intercept. Only unsigned codes 0..4095 are "
-            "mapped to -pi..pi. Raw integers are not treated as radians."
+            "no Rescale Slope/Intercept. Unsigned codes 0..4095 map to "
+            "-pi..pi, and signed codes -2048..2047 map with code*pi/2048. "
+            "Raw integers outside those ranges are not treated as radians."
         )
     if _within_radians(values):
         return values
@@ -258,6 +333,12 @@ def _consume_nifti(path, component_pair, nifti_real, nifti_imag, loose, result):
             frames = _frames_from_series(array, filename, component_pair, header)
             nifti_real.extend(frame[0] for frame in frames)
             nifti_imag.extend(frame[1] for frame in frames)
+            if not result.family:
+                kind = _series_component_kind(filename, component_pair)
+                if kind == "magnitude_phase":
+                    result.family = "magnitude_phase"
+                else:
+                    result.family = "real_imaginary"
             return
         image2d = _as_2d(array, filename)
     except ValueError as exc:
@@ -468,29 +549,60 @@ def _zip_components(first_items, second_items, kind, real_sources, imag_sources,
 
 
 def _dicom_sources(items):
+    """Pick one complex family.  B0 was already taken out of ``items``.
+
+    A folder from GE, Philips, or Siemens often contains a plain image plus
+    real/imaginary and magnitude/phase.  A complete real/imaginary pair wins.
+    Otherwise a complete magnitude/phase pair is converted.  The other family
+    is noted, not mixed in and not a hard failure.  An incomplete folder still
+    reports the old problem.
+    """
+
     reals = [item for item in items if item.kind == "real"]
     imags = [item for item in items if item.kind == "imaginary"]
     mags = [item for item in items if item.kind == "magnitude"]
     phases = [item for item in items if item.kind == "phase"]
     problems = []
-    if reals or imags:
+    notes = []
+    real_balanced = len(reals) > 0 and len(reals) == len(imags)
+    phase_balanced = len(mags) > 0 and len(mags) == len(phases)
+    if real_balanced or ((reals or imags) and not phase_balanced):
         if mags or phases:
             names = ", ".join(item.filename for item in mags + phases)
-            problems.append(
-                f"{names}: magnitude/phase DICOM was not mixed into a "
-                "real/imaginary series."
+            notes.append(
+                ("family",
+                 "Kept real/imaginary"
+                 f" ({len(reals)} real, {len(imags)} imaginary). "
+                 "Did not use magnitude/phase: "
+                 f"{names}.")
             )
         return (
             [item.path for item in _sort_items(reals)],
             [item.path for item in _sort_items(imags)],
             problems,
+            notes,
+            "real_imaginary" if (reals or imags) else "",
         )
-    return _magnitude_phase_sources(_sort_items(mags), _sort_items(phases), problems)
+    if phase_balanced or mags or phases:
+        if reals or imags:
+            names = ", ".join(item.filename for item in reals + imags)
+            notes.append(
+                ("family",
+                "Real/imaginary is not a complete pair, so magnitude/phase "
+                f"is used ({len(mags)} magnitude, {len(phases)} phase). "
+                f"Did not use: {names}.")
+            )
+        real_sources, imag_sources, problems = _magnitude_phase_sources(
+            _sort_items(mags), _sort_items(phases), problems
+        )
+        return real_sources, imag_sources, problems, notes, "magnitude_phase"
+    return [], [], problems, notes, ""
 
 
 def _magnitude_phase_sources(mags, phases, problems):
     real_sources = []
     imag_sources = []
+    force_signed = _batch_phase_signed(phases)
     count = min(len(mags), len(phases))
     for index in range(count):
         mag = mags[index]
@@ -499,7 +611,10 @@ def _magnitude_phase_sources(mags, phases, problems):
             mag_ds = pydicom.dcmread(mag.path)
             phase_ds = pydicom.dcmread(phase.path)
             magnitude = _apply_rescale(mag_ds.pixel_array, mag_ds)
-            radians = phase_to_radians(phase_ds.pixel_array, phase_ds, phase.filename)
+            radians = phase_to_radians(
+                phase_ds.pixel_array, phase_ds, phase.filename,
+                force_signed=force_signed,
+            )
         except Exception as exc:
             problems.append(f"{phase.filename}: {exc}" if phase.filename not in str(exc) else str(exc))
             continue
@@ -528,6 +643,51 @@ def _magnitude_phase_sources(mags, phases, problems):
             f"(0008,9208)={item.component or 'absent'}."
         )
     return real_sources, imag_sources, problems
+
+
+def _batch_phase_signed(phases):
+    """True when the batch is signed 12-bit, False when unsigned, None when unclear.
+
+    Only one mapping is used for every file in the same import.  A
+    per-frame heuristic would pick different scales for a baseline with
+    negative codes vs a heated frame that is all-positive, shifting the
+    phase by ~π in that single frame and destroying the temperature.
+
+    PixelRepresentation is checked first.  When it is missing or conflicts
+    with the observed value range, the range wins because the one thing
+    that must not happen is two mappings in one sequence.
+    """
+    if not phases:
+        return None
+    overall_low = None
+    overall_high = None
+    for item in phases:
+        try:
+            ds = pydicom.dcmread(item.path)
+            low = float(np.min(ds.pixel_array))
+            high = float(np.max(ds.pixel_array))
+            if overall_low is None or low < overall_low:
+                overall_low = low
+            if overall_high is None or high > overall_high:
+                overall_high = high
+        except Exception:
+            continue
+    if overall_low is None:
+        return None
+    # A single negative pixel anywhere in the batch means signed mapping.
+    if overall_low < 0:
+        if (
+            overall_low >= _SIGNED_PHASE_MIN
+            and overall_high <= _SIGNED_PHASE_MAX
+        ):
+            return True
+        return None
+    if (
+        overall_low >= 0
+        and overall_high <= _PHASE_CODE_MAX
+    ):
+        return False
+    return None
 
 
 def _sort_items(items):

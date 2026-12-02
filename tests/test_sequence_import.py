@@ -156,8 +156,13 @@ def test_phase_scale_uses_rescale_and_refuses_raw_integers():
     assert np.allclose(phase_to_radians(np.array([[0.25, -0.5]]), None, "radians"), [0.25, -0.5])
     with pytest.raises(ValueError, match="not treated as radians"):
         phase_to_radians(np.array([[0, 1, 2, 3]]), None, "small-integers")
-    with pytest.raises(ValueError, match="0..4095"):
-        phase_to_radians(np.array([[-2048, 2047]]), None, "signed")
+    signed = phase_to_radians(np.array([[-2048, 0], [1800, 2047]]), None, "signed")
+    assert np.allclose(signed[0, 0], -np.pi)
+    assert np.allclose(signed[0, 1], 0.0)
+    assert np.allclose(signed[1, 0], 1800 / 2048.0 * np.pi)
+    assert np.allclose(signed[1, 1], 2047 / 2048.0 * np.pi)
+    with pytest.raises(ValueError, match="not treated as radians"):
+        phase_to_radians(np.array([[-3000, 3000]]), None, "outside-signed-12bit")
 
     class _Wide:
         RescaleSlope = 2.0
@@ -203,11 +208,14 @@ def test_real_imag_dicom_reaches_temperature(tmp_path):
     controller = _controller()
     controller.batch_load_dicom([str(folder)])
 
-    joined = "\n".join(controller.view.errors)
+    assert controller.view.errors == []
+    joined = "\n".join(controller.view.statuses)
     assert "unknown_slice.dcm" in joined
     assert "ImageType (0008,0008)" in joined
     assert "DERIVED" in joined
     assert "Complex Image Component (0008,9208)" in joined
+    assert "data type real/imaginary" in joined
+    assert "usable for temperature" in joined
     assert any("readme.txt" in message for message in controller.view.statuses)
     assert controller.view.frame_counts == (2, 2, 0)
     assert controller.model.te == 10.0
@@ -666,3 +674,221 @@ def test_shape_mismatch_does_not_calculate(tmp_path):
     assert controller.model.real2.shape == (5, 6)
     assert controller.model.calculate_temperature(37.0) is False
     assert any("Error calculating temperature" in message for message in errors)
+
+
+def test_signed_magnitude_phase_codes_reach_temperature(tmp_path):
+    folder = Path(tmp_path)
+    _write_dicom(
+        folder / "mag_a.dcm",
+        _constant(20),
+        image_type=["ORIGINAL", "PRIMARY", "MAGNITUDE"],
+        acquisition_time="100000",
+    )
+    _write_dicom(
+        folder / "phase_a.dcm",
+        _constant(-1800),
+        image_type=["ORIGINAL", "PRIMARY", "PHASE"],
+        acquisition_time="100000",
+    )
+    _write_dicom(
+        folder / "mag_b.dcm",
+        _constant(20),
+        image_type=["ORIGINAL", "PRIMARY", "MAGNITUDE"],
+        acquisition_time="100200",
+    )
+    _write_dicom(
+        folder / "phase_b.dcm",
+        _constant(1800),
+        image_type=["ORIGINAL", "PRIMARY", "PHASE"],
+        acquisition_time="100200",
+    )
+    controller = _controller()
+    controller.batch_load_dicom([str(folder)], component_pair="magnitude_phase")
+    assert controller.view.errors == []
+    assert controller.view.frame_counts == (2, 2, 0)
+    phase = np.angle(controller.model.real1 + 1j * controller.model.imag1)
+    assert np.allclose(phase, -1800 / 2048.0 * np.pi)
+    joined = "\n".join(controller.view.statuses)
+    assert "data type magnitude/phase" in joined
+    assert "usable for temperature" in joined
+    assert controller.model.calculate_temperature(37.0) is True
+    assert np.isfinite(controller.model.temperature_map).any()
+
+
+def test_mixed_image_real_and_magnitude_phase_keeps_one_family(tmp_path):
+    folder = Path(tmp_path)
+    _write_dicom(
+        folder / "plain.dcm",
+        _constant(1),
+        image_type=["ORIGINAL", "PRIMARY", "IMAGE"],
+        acquisition_time="090000",
+    )
+    _write_dicom(
+        folder / "only_real.dcm",
+        _constant(9),
+        image_type=["ORIGINAL", "PRIMARY", "REAL"],
+        acquisition_time="090000",
+    )
+    _write_dicom(
+        folder / "mag.dcm",
+        _constant(12),
+        image_type=["ORIGINAL", "PRIMARY", "M"],
+        acquisition_time="090000",
+    )
+    _write_dicom(
+        folder / "phase.dcm",
+        _constant(-1800),
+        image_type=["ORIGINAL", "PRIMARY", "P"],
+        acquisition_time="090000",
+    )
+    _write_dicom(
+        folder / "mag_late.dcm",
+        _constant(12),
+        image_type=["ORIGINAL", "PRIMARY", "M"],
+        acquisition_time="090200",
+    )
+    _write_dicom(
+        folder / "phase_late.dcm",
+        _constant(900),
+        image_type=["ORIGINAL", "PRIMARY", "P"],
+        acquisition_time="090200",
+    )
+    _write_dicom(
+        folder / "b0.dcm",
+        _constant(0),
+        series_description="B0 MAP",
+        acquisition_time="090000",
+    )
+    controller = _controller()
+    controller.batch_load_dicom([str(folder)])
+    assert controller.view.errors == []
+    assert controller.view.frame_counts == (2, 2, 1)
+    joined = "\n".join(controller.view.statuses)
+    assert "magnitude/phase is used" in joined
+    assert "only_real.dcm" in joined
+    assert "plain.dcm" in joined
+    assert "data type magnitude/phase" in joined
+    phase = np.angle(controller.model.real1 + 1j * controller.model.imag1)
+    assert np.allclose(phase, -1800 / 2048.0 * np.pi)
+    assert controller.model.dem_b0_map is not None
+
+    complete = Path(tmp_path) / "both"
+    complete.mkdir()
+    _write_dicom(complete / "real.dcm", _constant(4), image_type=["ORIGINAL", "PRIMARY", "R"], acquisition_time="100000")
+    _write_dicom(complete / "imag.dcm", _constant(0), image_type=["ORIGINAL", "PRIMARY", "I"], acquisition_time="100000")
+    _write_dicom(complete / "real_b.dcm", _constant(3), image_type=["ORIGINAL", "PRIMARY", "R"], acquisition_time="100200")
+    _write_dicom(complete / "imag_b.dcm", _constant(1), image_type=["ORIGINAL", "PRIMARY", "I"], acquisition_time="100200")
+    _write_dicom(complete / "mag.dcm", _constant(8), image_type=["ORIGINAL", "PRIMARY", "M"], acquisition_time="100000")
+    _write_dicom(complete / "phase.dcm", _constant(1000), image_type=["ORIGINAL", "PRIMARY", "P"], acquisition_time="100000")
+    kept = _controller()
+    kept.batch_load_dicom([str(complete)])
+    assert kept.view.errors == []
+    assert kept.view.frame_counts == (2, 2, 0)
+    assert np.allclose(kept.model.real1, 4)
+    assert any("Did not use magnitude/phase" in message for message in kept.view.statuses)
+    assert "data type real/imaginary" in "\n".join(kept.view.statuses)
+
+
+def test_baseline_keeps_one_frame_and_reload_is_idempotent(tmp_path):
+    baseline = Path(tmp_path) / "baseline"
+    sequence = Path(tmp_path) / "sequence"
+    baseline.mkdir()
+    sequence.mkdir()
+    for index, clock in enumerate(("100000", "100200")):
+        _write_dicom(
+            baseline / f"real_{index}.dcm",
+            _constant(10 + index),
+            image_type=["ORIGINAL", "PRIMARY", "REAL"],
+            acquisition_time=clock,
+        )
+        _write_dicom(
+            baseline / f"imag_{index}.dcm",
+            _constant(0),
+            image_type=["ORIGINAL", "PRIMARY", "IMAGINARY"],
+            acquisition_time=clock,
+        )
+    for index, phase in enumerate((-1800, -200, 1800)):
+        clock = f"11000{index}"
+        _write_dicom(
+            sequence / f"mag_{index}.dcm",
+            _constant(15),
+            image_type=["ORIGINAL", "PRIMARY", "MAGNITUDE"],
+            acquisition_time=clock,
+        )
+        _write_dicom(
+            sequence / f"phase_{index}.dcm",
+            _constant(phase),
+            image_type=["ORIGINAL", "PRIMARY", "PHASE"],
+            acquisition_time=clock,
+        )
+    controller = _controller()
+    controller.batch_load_dicom([str(sequence)])
+    controller.batch_load_dicom([str(sequence)])
+    assert controller.view.errors == []
+    assert controller.view.frame_counts == (3, 3, 0)
+    assert len(controller.view.all_real_files) == 3
+    controller.batch_load_dicom([str(baseline)], role="baseline")
+    assert len(controller.view.baseline_real_files) == 1
+    assert len(controller.view.baseline_imag_files) == 1
+    assert np.allclose(controller.model.real1, 10)
+    assert any("Baseline keeps a single frame" in message for message in controller.view.statuses)
+    assert "data type real/imaginary" in "\n".join(controller.view.statuses)
+
+    cinema = CinemaModel.__new__(CinemaModel)
+    cinema.thermometry_model = ThermometryModel()
+    cinema.temperature_sequence = []
+    cinema.validity_sequence = []
+    cinema.error_occurred = _Signal()
+    cinema.calculation_progress = _Signal()
+    cinema.calculation_complete = _Signal()
+    sequence_maps = cinema.calculate_temperature_sequence(
+        controller.view.all_real_files,
+        controller.view.all_imag_files,
+        37.0,
+    )
+    assert sequence_maps is not None and len(sequence_maps) == 2
+    assert all(frame is not None and np.isfinite(frame).any() for frame in sequence_maps)
+
+
+def test_signed_batch_applies_one_mapping_even_when_later_frames_are_unsigned(tmp_path):
+    folder = Path(tmp_path)
+    # Baseline has negative phase codes (-1800 → signed mapping).
+    _write_dicom(
+        folder / "mag_baseline.dcm",
+        _constant(15, shape=(2, 2)),
+        complex_component="MAGNITUDE",
+        acquisition_time="100000",
+    )
+    _write_dicom(
+        folder / "phase_baseline.dcm",
+        np.array([[-1800, 0], [1800, -2048]], dtype=np.int16),
+        complex_component="PHASE",
+        acquisition_time="100000",
+    )
+    # Later frame is all non-negative (2048 → unsigned mapping if alone).
+    _write_dicom(
+        folder / "mag_late.dcm",
+        _constant(15, shape=(2, 2)),
+        complex_component="MAGNITUDE",
+        acquisition_time="100200",
+    )
+    _write_dicom(
+        folder / "phase_late.dcm",
+        np.array([[2000, 0], [1500, 2047]], dtype=np.uint16),
+        complex_component="PHASE",
+        acquisition_time="100200",
+    )
+    controller = _controller()
+    controller.batch_load_dicom([str(folder)])
+    assert controller.view.errors == []
+    # Both frames must use the same mapping so the -pi offset cancels.
+    phase0 = np.angle(controller.model.real1 + 1j * controller.model.imag1)
+    phase1 = np.angle(controller.model.real2 + 1j * controller.model.imag2)
+    # Signed mapping: -1800 / 2048 * pi ≈ -2.76  vs unsigned: 2048/4095*2pi-pi ≈ 0
+    assert np.allclose(phase0[0, 0], -1800 / 2048.0 * np.pi)
+    # If the second frame were mapped unsigned the value would be near 0:
+    assert not np.allclose(phase1[0, 0], 0.0, atol=0.3)
+    assert controller.model.calculate_temperature(37.0) is True
+    assert np.isfinite(controller.model.temperature_map).any()
+    # Temperature must be in a plausible PRF range (not ~half-cycle error).
+    assert np.max(np.abs(controller.model.temperature_change)) < 10.0
