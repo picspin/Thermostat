@@ -205,6 +205,23 @@ def test_release_body_states_the_shipping_limits():
     assert "MR_Thermometry-windows.zip" in text
 
 
+def test_signpath_runs_only_on_a_version_tag():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "sign-windows:" in text
+    assert "if: startsWith(github.ref, 'refs/tags/v')" in text
+    assert "secrets.SIGNPATH_API_TOKEN" in text
+    assert "vars.SIGNPATH_ORGANIZATION_ID" in text
+    assert "vars.SIGNPATH_PROJECT_SLUG" in text
+    assert "signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b" in text
+    assert "signtool" in text and "verify /pa /tw" in text
+    assert "needs: [sign-windows, build-macos]" in text
+    assert "name: MR_Thermometry-windows-signed" in text
+    config = (ROOT / ".signpath" / "artifact-configuration.xml").read_text(encoding="utf-8")
+    assert 'path="MR_Thermometry.exe"' in config
+    assert "<authenticode-sign/>" in config
+    assert "api-token: ${{ secrets.SIGNPATH_API_TOKEN }}" in text
+
+
 def test_release_doc_does_not_copy_the_user_facing_notes():
     doc = (ROOT / "docs" / "release.md").read_text(encoding="utf-8")
     assert "windows-build.yml" in doc

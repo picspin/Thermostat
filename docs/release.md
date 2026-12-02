@@ -22,13 +22,20 @@ Issue #41 里已经定下的发布方式。温度公式、CEM43、配准预设�
 
 从上一个 GitHub Release 取 zip 和 DMG。不要改已经发出的 tag。需要撤回时把该 Release 标成 pre-release 或删除，再另发下一个 patch。
 
-## SignPath 还没接上
+## SignPath
 
-Foundation 还没有批准这个仓库，CI 里也没有 API token。批准前 tag 仍发布，说明里不要写成已经签名。用户看到的提示写在 workflow 的 release body 里。
+Foundation 已批准本仓库。签名 job 在 `.github/workflows/windows-build.yml` 里，只在 `v*` tag 上运行。PR 不读 token。缺下面任何一项时，tag 失败，不会发出未签名的 zip。
 
-批准之后：
+在仓库 Settings → Secrets and variables → Actions 里添加（值来自 SignPath 控制台，不要写进 git）：
 
-1. 按 [SignPath 的 GitHub 可信构建](https://docs.signpath.io/trusted-build-systems/github) 接入。token 放在 Actions secret。
-2. 签名 job 只在 `v*.*.*` tag 上运行。PR 不读这个 secret。
-3. 签 exe（以及将来若有的安装器），带 RFC 3161 时间戳。`signtool verify /pa` 通过后再把「未签名则不发布」开起来。
-4. 签名不等于 SmartScreen 立刻消失，信誉要积累。说明里照实写。
+| 种类 | 名字 | 值 |
+| --- | --- | --- |
+| Secret | `SIGNPATH_API_TOKEN` | 有 Submitter 权限的 CI 用户 token |
+| Variable | `SIGNPATH_ORGANIZATION_ID` | 组织 ID |
+| Variable | `SIGNPATH_PROJECT_SLUG` | 项目 slug |
+| Variable | `SIGNPATH_SIGNING_POLICY_SLUG` | 不填则用 `release-signing` |
+| Variable | `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | 不填则用 `windows-exe` |
+
+Artifact configuration 用仓库里的 `.signpath/artifact-configuration.xml`：只对 `MR_Thermometry.exe` 做 Authenticode。`_internal` 不签。策略若要人工批准，tag 的 job 最多等约 5 小时 45 分。签完用 `signtool verify /pa /tw` 检查时间戳，通过后才把 exe 放回 zip 并发布。
+
+面向用户的说法以 workflow 的 release body 为准。
