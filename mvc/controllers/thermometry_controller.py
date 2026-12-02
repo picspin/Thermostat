@@ -660,6 +660,17 @@ class ThermometryController:
         except Exception as exc:
             self.view.show_error(f"Failed to import images: {exc}")
             return
+        if role == "baseline":
+            # Baseline stays one reference frame.  Cinema uses the sequence
+            # role, which keeps every real/imaginary or magnitude/phase frame.
+            frame_count = max(len(result.real_sources), len(result.imag_sources))
+            if frame_count > 1:
+                result.notes.append(
+                    "Baseline keeps a single frame. "
+                    f"{frame_count} frames were read; later frames were not loaded."
+                )
+                result.real_sources = list(result.real_sources[:1])
+                result.imag_sources = list(result.imag_sources[:1])
         if result.problems:
             self.view.show_error("Could not identify image type:\n" + "\n".join(result.problems))
         if result.missing:
@@ -668,6 +679,8 @@ class ThermometryController:
             self.view.update_status(
                 "Skipped unreadable: " + ", ".join(result.skipped)
             )
+        for note in result.notes:
+            self.view.update_status("Loaded data type: " + note)
         if (
             not result.real_sources
             and not result.imag_sources
@@ -694,7 +707,11 @@ class ThermometryController:
             real_count = len(result.real_sources)
             imag_count = len(result.imag_sources)
             self.view.update_status(_frame_summary(
-                "Loaded baseline sequence", real_count, imag_count, len(result.b0_paths)
+                "Loaded baseline sequence",
+                real_count,
+                imag_count,
+                len(result.b0_paths),
+                family=result.family,
             ))
             return
 
@@ -704,7 +721,12 @@ class ThermometryController:
         if hasattr(self.view, "set_frame_counts"):
             self.view.set_frame_counts(real_count, imag_count, b0_count)
         stored = _frame_summary(
-            "Stored", real_count, imag_count, b0_count, cinema=True
+            "Loaded sequence",
+            real_count,
+            imag_count,
+            b0_count,
+            cinema=True,
+            family=result.family,
         )
         self.view.update_status(stored)
 
@@ -766,7 +788,7 @@ class ThermometryController:
             self.model.registration_result = None
 
 
-def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False):
+def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False, family=""):
     text = (
         f"{prefix}: {real_count} real frames and {imag_count} imaginary frames"
         if prefix.startswith("Loaded")
@@ -774,6 +796,13 @@ def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False):
     )
     if b0_count:
         text += f" and {b0_count} B0"
+    labels = {
+        "real_imaginary": "real/imaginary",
+        "magnitude_phase": "magnitude/phase",
+    }
+    label = labels.get(family, "")
+    if label:
+        text += f"; data type {label}"
     missing = []
     if real_count <= 0:
         missing.append("real")
@@ -781,8 +810,11 @@ def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False):
         missing.append("imag")
     if missing:
         text += " (missing: " + ", ".join(missing) + ")"
+        text += "; not usable for temperature"
     elif cinema:
-        text += " for Cinema feature"
+        text += " for Cinema feature; usable for temperature"
+    else:
+        text += "; usable for temperature"
     return text
 
 
