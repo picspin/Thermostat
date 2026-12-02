@@ -51,6 +51,15 @@ _COLLECT_KWARGS_622 = frozenset({
     "upx",
     "upx_exclude",
 })
+# BUNDLE.__init__ in PyInstaller/building/osx.py for 6.22.3. Same *args/**kwargs
+# pattern: a misspelled bundle_identifier is ignored and the .app still builds.
+_BUNDLE_KWARGS_622 = frozenset({
+    "bundle_identifier",
+    "icon",
+    "info_plist",
+    "name",
+    "version",
+})
 
 
 def _record(kind, recorded):
@@ -93,7 +102,11 @@ def _by_kind(recorded, kind):
 
 
 def _assert_known_build_kwargs(recorded):
-    allowed = {"EXE": _EXE_KWARGS_622, "COLLECT": _COLLECT_KWARGS_622}
+    allowed = {
+        "EXE": _EXE_KWARGS_622,
+        "COLLECT": _COLLECT_KWARGS_622,
+        "BUNDLE": _BUNDLE_KWARGS_622,
+    }
     for kind, _args, kwargs in recorded:
         if kind not in allowed:
             continue
@@ -203,12 +216,35 @@ def test_release_body_states_the_shipping_limits():
     assert "SignPath Foundation" in text
     assert "不能在 Intel Mac 上运行" in text
     assert "MR_Thermometry-windows.zip" in text
+    # docs/release.md points here for the user-facing wording. These
+    # sentences are that wording; deleting them would leave the pointer dangling.
+    assert "Windows 已保护你的电脑" in text
+    assert "解压整个 `MR_Thermometry` 目录，运行里面的 `MR_Thermometry.exe`" in text
+    assert "不要把 exe 单独拷走。它依赖同一目录下的 `_internal`" in text
+
+
+def _job_fields(text, name):
+    """Top-level scalar fields of one workflow job, not the whole file."""
+    lines = text.splitlines()
+    try:
+        start = lines.index(f"  {name}:")
+    except ValueError as exc:
+        raise AssertionError(f"workflow has no job {name}") from exc
+    fields = {}
+    for line in lines[start + 1:]:
+        if line.startswith("  ") and not line.startswith("   ") and line.strip():
+            break
+        if line.startswith("    ") and not line.startswith("     ") and ":" in line:
+            key, value = line.strip().split(":", 1)
+            fields[key] = value.strip()
+    return fields
 
 
 def test_signpath_runs_only_on_a_version_tag():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "sign-windows:" in text
-    assert "if: startsWith(github.ref, 'refs/tags/v')" in text
+    sign = _job_fields(text, "sign-windows")
+    assert sign["if"] == "startsWith(github.ref, 'refs/tags/v')"
+    assert sign["timeout-minutes"] == "390"
     assert "secrets.SIGNPATH_API_TOKEN" in text
     assert "vars.SIGNPATH_ORGANIZATION_ID" in text
     assert "vars.SIGNPATH_PROJECT_SLUG" in text

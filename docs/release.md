@@ -36,6 +36,6 @@ Foundation 已批准本仓库。签名 job 在 `.github/workflows/windows-build.
 | Variable | `SIGNPATH_SIGNING_POLICY_SLUG` | 不填则用 `release-signing` |
 | Variable | `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | 不填则用 `windows-exe` |
 
-Artifact configuration 用仓库里的 `.signpath/artifact-configuration.xml`：只对 `MR_Thermometry.exe` 做 Authenticode。`_internal` 不签。策略若要人工批准，tag 的 job 最多等约 5 小时 45 分。签完用 `signtool verify /pa /tw` 检查时间戳，通过后才把 exe 放回 zip 并发布。
+仓库里的 `.signpath/artifact-configuration.xml` 只是粘贴来源，CI 不读它。生效的是 SignPath 控制台里 slug `windows-exe` 的那份副本。改其中一处时同步另一处。内容是只对 `MR_Thermometry.exe` 做 Authenticode，`_internal` 不签。策略若要人工批准，签名请求最多等约 5 小时 45 分；job 超时是 390 分钟，验签和重新打包留有余量。签完用 `signtool verify /pa /tw` 检查时间戳，通过后才把 exe 放回 zip 并发布。
 
 面向用户的说法以 workflow 的 release body 为准。
