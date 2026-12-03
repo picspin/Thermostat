@@ -181,6 +181,7 @@ class ThermometryController:
         original_temperature,
         apply_gaussian,
         apply_b0_correction,
+        apply_drift_correction,
         apply_motion_correction,
     ):
         """GUI entry.  Registration runs off the UI thread; the numbers do not change.
@@ -213,7 +214,8 @@ class ThermometryController:
                 original_temperature,
                 apply_gaussian,
                 apply_b0_correction,
-                False,
+                apply_drift_correction=apply_drift_correction,
+                apply_motion_correction=False,
             )
             return
         self._ensure_motion_job()
@@ -254,6 +256,7 @@ class ThermometryController:
                 original_temperature,
                 apply_gaussian,
                 apply_b0_correction,
+                apply_drift_correction,
                 snapshot,
                 generation,
             ),
@@ -281,7 +284,7 @@ class ThermometryController:
         base = config_for_body_part(self.registration_config, body)
         return with_coarse_liver_mask(base, requested)
 
-    def calculate_temperature(self, original_temperature, apply_gaussian, apply_b0_correction, apply_motion_correction):
+    def calculate_temperature(self, original_temperature, apply_gaussian, apply_b0_correction, apply_drift_correction=False, apply_motion_correction=False):
         """Handle temperature calculation request.
 
         This path stays synchronous.  Direct callers and tests use it, and the
@@ -307,7 +310,8 @@ class ThermometryController:
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
-            use_registration,
+            apply_drift_correction=False,
+            use_registration=use_registration,
         )
 
     def _show_temperature_result(
@@ -315,12 +319,14 @@ class ThermometryController:
         original_temperature,
         apply_gaussian,
         apply_b0_correction,
+        apply_drift_correction,
         use_registration,
     ):
         success = self.model.calculate_temperature(
             original_temperature=original_temperature,
             apply_gaussian_filter=apply_gaussian,
             apply_b0_correction=apply_b0_correction,
+            apply_drift_correction=apply_drift_correction,
             use_registration=use_registration,
         )
         
@@ -346,6 +352,7 @@ class ThermometryController:
         original_temperature,
         apply_gaussian,
         apply_b0_correction,
+        apply_drift_correction,
         snapshot,
         generation,
     ):
@@ -381,7 +388,8 @@ class ThermometryController:
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
-            use_registration,
+            apply_drift_correction,
+            use_registration=use_registration,
         )
 
     def _accept_registration(self, result):

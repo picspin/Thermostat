@@ -151,7 +151,7 @@ def test_background_registration_applies_the_same_accept_rule():
     registrar = ImmediateRegistrar()
     controller = _controller(registrar)
 
-    controller.begin_calculate_temperature(37.0, False, False, True)
+    controller.begin_calculate_temperature(37.0, False, False, False, True)
 
     assert _pump(lambda: controller.model.calc_kwargs is not None)
     assert controller.model.calc_kwargs["use_registration"] is True
@@ -169,7 +169,7 @@ def test_cancel_discards_the_background_registration():
     registrar = BlockingRegistrar()
     controller = _controller(registrar)
 
-    controller.begin_calculate_temperature(37.0, False, False, True)
+    controller.begin_calculate_temperature(37.0, False, False, False, True)
     assert registrar.started.wait(3)
     controller._cancel_motion_correction()
     assert any("Cancelling" in item for item in controller.view.statuses)
@@ -185,7 +185,7 @@ def test_background_registration_is_discarded_when_the_images_change():
     registrar = BlockingRegistrar()
     controller = _controller(registrar)
 
-    controller.begin_calculate_temperature(37.0, False, False, True)
+    controller.begin_calculate_temperature(37.0, False, False, False, True)
     assert registrar.started.wait(3)
     controller.model.real2 = np.zeros((8, 8))
     registrar.release.set()
@@ -200,9 +200,9 @@ def test_a_second_background_registration_is_refused_while_one_is_running():
     registrar = BlockingRegistrar()
     controller = _controller(registrar)
 
-    controller.begin_calculate_temperature(37.0, False, False, True)
+    controller.begin_calculate_temperature(37.0, False, False, False, True)
     assert registrar.started.wait(3)
-    controller.begin_calculate_temperature(37.0, False, False, True)
+    controller.begin_calculate_temperature(37.0, False, False, False, True)
     assert any("already running" in item for item in controller.view.errors)
     registrar.release.set()
     assert _pump(lambda: controller.model.calc_kwargs is not None)
@@ -221,6 +221,7 @@ def test_a_stale_registration_callback_does_not_overwrite_a_newer_job():
         37.0,
         False,
         False,
+        False,
         controller._image_snapshot(),
         1,
     )
@@ -233,7 +234,7 @@ def test_begin_without_motion_correction_stays_synchronous():
     registrar = ImmediateRegistrar()
     controller = _controller(registrar)
 
-    controller.begin_calculate_temperature(36.5, True, False, False)
+    controller.begin_calculate_temperature(36.5, True, False, False, False)
 
     assert registrar.calls == []
     assert controller.model.calc_kwargs["use_registration"] is False
