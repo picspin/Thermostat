@@ -122,7 +122,7 @@ def test_apply_motion_correction_reports_warning():
 def test_registration_warning_survives_the_completion_status():
     controller, _, view, _ = _controller(_result(dice=0.8, status="warning"))
 
-    controller.calculate_temperature(37.0, False, False, True)
+    controller.calculate_temperature(37.0, False, False, apply_drift_correction=False, apply_motion_correction=True)
 
     assert "Temperature calculation complete" in view.statuses[-1]
     assert "Warning: Registration quality" in view.statuses[-1]
@@ -226,7 +226,7 @@ def test_unchecked_coarse_liver_keeps_the_stored_config_object():
 def test_calculate_temperature_uses_registration_when_it_succeeds():
     controller, model, view, _ = _controller(_result())
 
-    controller.calculate_temperature(37.0, False, False, True)
+    controller.calculate_temperature(37.0, False, False, apply_drift_correction=False, apply_motion_correction=True)
 
     assert model.calc_kwargs["use_registration"] is True
     assert model.calc_kwargs["original_temperature"] == 37.0
@@ -251,7 +251,7 @@ def test_calculate_temperature_falls_back_when_registration_fails():
     )
     controller, model, view, _ = _controller(failure)
 
-    controller.calculate_temperature(37.0, False, False, True)
+    controller.calculate_temperature(37.0, False, False, apply_drift_correction=False, apply_motion_correction=True)
 
     assert model.calc_kwargs["use_registration"] is False
     assert any("Proceeding without it" in item for item in view.errors)
@@ -261,7 +261,7 @@ def test_calculate_temperature_falls_back_when_registration_fails():
 def test_calculate_temperature_without_motion_correction_does_not_register():
     controller, model, view, registrar = _controller(_result())
 
-    controller.calculate_temperature(37.0, False, False, False)
+    controller.calculate_temperature(37.0, False, False, apply_drift_correction=False, apply_motion_correction=False)
 
     assert registrar.calls == []
     assert model.calc_kwargs["use_registration"] is False

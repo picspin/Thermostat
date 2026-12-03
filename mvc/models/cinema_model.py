@@ -63,6 +63,7 @@ class CinemaModel(QObject):
         
     def calculate_temperature_sequence(self, real_files, imag_files, original_temperature=37.0, 
                                       apply_gaussian=False, apply_b0_correction=False,
+                                      apply_drift_correction=False,
                                       apply_motion_correction=False, registrar=None,
                                       registration_config=None, stop_event=None):
         """Calculate temperature maps for a sequence of real/imaginary file pairs.
@@ -197,6 +198,7 @@ class CinemaModel(QObject):
                     original_temperature=original_temperature,
                     apply_gaussian_filter=apply_gaussian,
                     apply_b0_correction=apply_b0_correction,
+                    apply_drift_correction=apply_drift_correction,
                     use_registration=use_registration,
                 )
                 

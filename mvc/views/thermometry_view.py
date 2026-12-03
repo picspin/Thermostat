@@ -105,7 +105,7 @@ class ThermometryView(QMainWindow):
     # Define signals for UI events.  Real/imag frames arrive through the
     # baseline and sequence imports, not four single-file signals.
     load_b0_map_signal = pyqtSignal(str)
-    calculate_signal = pyqtSignal(float, bool, bool, bool)  # Added motion correction
+    calculate_signal = pyqtSignal(float, bool, bool, bool, bool)  # drift correction
     reset_signal = pyqtSignal()
     save_temperature_map_signal = pyqtSignal(str)
     save_temperature_data_signal = pyqtSignal(str)
@@ -270,6 +270,18 @@ class ThermometryView(QMainWindow):
         
         self.b0_correction_checkbox = QCheckBox('Apply B0 Correction', self)
         options_layout.addWidget(self.b0_correction_checkbox)
+
+        self.drift_correction_checkbox = QCheckBox(
+            'Apply Background Drift Correction', self
+        )
+        self.drift_correction_checkbox.setToolTip(
+            'Fits a 2nd-order polynomial to high-signal tissue phase '
+            'and subtracts it.  Removes the slow scanner B₀ drift — '
+            'the largest source of false temperature — without '
+            'needing an external B0 map.  Recommended when the '
+            'temperature map shows a large, smooth spatial ramp.'
+        )
+        options_layout.addWidget(self.drift_correction_checkbox)
         
         # Motion correction checkbox - New feature
         self.motion_correction_checkbox = QCheckBox('Apply Motion Correction', self)
@@ -550,8 +562,9 @@ class ThermometryView(QMainWindow):
             original_temperature = self.original_temp_input.value()
             apply_gaussian = self.gaussian_filter_checkbox.isChecked()
             apply_b0_correction = self.b0_correction_checkbox.isChecked()
+            apply_drift_correction = self.drift_correction_checkbox.isChecked()
             apply_motion_correction = self.motion_correction_checkbox.isChecked()
-            self.calculate_signal.emit(original_temperature, apply_gaussian, apply_b0_correction, apply_motion_correction)
+            self.calculate_signal.emit(original_temperature, apply_gaussian, apply_b0_correction, apply_drift_correction, apply_motion_correction)
         except ValueError:
             self.show_error("Please enter a valid number for temperature.")
             
@@ -879,6 +892,7 @@ class ThermometryView(QMainWindow):
         self.original_temp_input.setValue(37.0)
         self.gaussian_filter_checkbox.setChecked(False)
         self.b0_correction_checkbox.setChecked(False)
+        self.drift_correction_checkbox.setChecked(False)
         self.motion_correction_checkbox.setChecked(False)
         # Drop any remembered abdomen check before the combo signal runs.
         self._coarse_liver_for_abdomen = None

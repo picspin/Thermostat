@@ -197,7 +197,7 @@ class ThermometryModel(QObject):
             print(f"Error loading B0 Map DICOM: {e}")
             return False
 
-    def calculate_temperature(self, original_temperature, apply_gaussian_filter=False, apply_b0_correction=False, use_registration=False, sigma=1.0):
+    def calculate_temperature(self, original_temperature, apply_gaussian_filter=False, apply_b0_correction=False, apply_drift_correction=False, use_registration=False, sigma=1.0):
         """Calculate temperature changes using PRF thermometry with improved filtering."""
         # A failed attempt must not leave the previous frame's low-signal mask.
         self.valid_temperature_mask = None
@@ -239,6 +239,17 @@ class ThermometryModel(QObject):
             
             # Calculate phase difference
             self.phase_diff = np.angle(complex2_norm * np.conj(complex1_norm))
+            
+            # Apply background drift correction before other filters.
+            # A 2nd-order 2D polynomial is fitted on high-signal tissue
+            # (10% magnitude) and subtracted.  This removes the slow
+            # scanner B0 drift — the largest source of false temperature —
+            # without needing an external B0 map.  The PRF formula and
+            # alpha are unchanged.
+            if apply_drift_correction:
+                self.phase_diff = self._apply_background_drift_correction(
+                    self.phase_diff, valid_signal_mask
+                )
             
             # Apply advanced Gaussian filtering if requested
             if apply_gaussian_filter:
@@ -648,6 +659,51 @@ class ThermometryModel(QObject):
         except Exception as e:
             print(f"Error in improved B0 correction: {e}")
             return phase_diff  # Return uncorrected phase if correction fails
+
+    def _apply_background_drift_correction(self, phase_diff, mask):
+        """Remove a slow phase ramp attributable to scanner B₀ drift.
+
+        A 2nd-order 2D polynomial is fitted on the high-signal (masked)
+        pixels and subtracted.  The remaining phase is primarily from
+        temperature, motion, and local susceptibility.  This is not a
+        QSM inversion and does not change the PRF formula.
+        """
+        try:
+            if not np.any(mask):
+                return phase_diff
+            rows, cols = phase_diff.shape
+            y_idx, x_idx = np.mgrid[0:rows, 0:cols]
+            x_norm = (x_idx - cols / 2.0) / (cols / 2.0)
+            y_norm = (y_idx - rows / 2.0) / (rows / 2.0)
+            # 2nd-order polynomial: 1 + x + y + x² + xy + y²
+            basis = np.column_stack([
+                np.ones_like(x_norm[mask]),
+                x_norm[mask],
+                y_norm[mask],
+                x_norm[mask] ** 2,
+                x_norm[mask] * y_norm[mask],
+                y_norm[mask] ** 2,
+            ])
+            obs = phase_diff[mask]
+            # Sample at most 8000 pixels to keep the fit fast.
+            if len(obs) > 8000:
+                indices = np.random.default_rng(0).choice(
+                    len(obs), 8000, replace=False
+                )
+                basis = basis[indices]
+                obs = obs[indices]
+            coeffs, _, _, _ = np.linalg.lstsq(basis, obs, rcond=None)
+            drift_surface = (
+                coeffs[0]
+                + coeffs[1] * x_norm
+                + coeffs[2] * y_norm
+                + coeffs[3] * x_norm ** 2
+                + coeffs[4] * x_norm * y_norm
+                + coeffs[5] * y_norm ** 2
+            )
+            return phase_diff - drift_surface
+        except Exception:
+            return phase_diff
 
     def _remove_temperature_outliers(self, mask, percentile_threshold=99.5):
         """Remove extreme temperature outliers while preserving anatomical features."""
