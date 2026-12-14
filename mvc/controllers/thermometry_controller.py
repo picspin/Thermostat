@@ -2,6 +2,7 @@ import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QProgressDialog, QWidget
 from mvc.controllers.background_work import BackgroundCall
+from mvc.models.app_state import Event, commit, view_sequence_busy
 from mvc.models.sequence_import import import_sequences
 from mvc.models.registration import (
     SimpleITKRegistrar,
@@ -191,7 +192,7 @@ class ThermometryController:
         registration that the user did not cancel uses the same accept and
         fallback rules as ``calculate_temperature``.
         """
-        if self.view.sequence_busy:
+        if view_sequence_busy(self.view):
             self.view.show_error(
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before calculating a temperature."
@@ -209,12 +210,20 @@ class ThermometryController:
             )
             return
         if not apply_motion_correction:
-            self.calculate_temperature(
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                False,
-            )
+            commit(self.view, Event.CALC_STARTED)
+            ok = False
+            try:
+                ok = bool(self.calculate_temperature(
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    False,
+                ))
+            finally:
+                commit(
+                    self.view,
+                    Event.CALC_FINISHED if ok else Event.CALC_FAILED,
+                )
             return
         self._ensure_motion_job()
         if self._motion_job.running():
@@ -244,7 +253,7 @@ class ThermometryController:
 
         self.view.update_status("Applying motion correction...")
         self._set_wait_cursor()
-        self._set_calc_button_enabled(False)
+        commit(self.view, Event.MOTION_STARTED)
         self._show_motion_dialog()
         self._motion_job.start(
             work,
@@ -290,7 +299,7 @@ class ThermometryController:
         # Check if we have all required data
         if self.model.real1 is None or self.model.imag1 is None or self.model.real2 is None or self.model.imag2 is None:
             self.view.show_error("Missing required DICOM data. Please load all required DICOM files.")
-            return
+            return False
             
         # Apply motion correction if requested.  A failed correction is
         # reported but the temperature calculation continues on the original
@@ -303,7 +312,7 @@ class ThermometryController:
             else:
                 use_registration = True
         
-        self._show_temperature_result(
+        return self._show_temperature_result(
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
@@ -338,6 +347,7 @@ class ThermometryController:
                 self.view.update_status("Temperature calculation complete")
         else:
             self.view.show_error("Temperature calculation failed")
+        return bool(success)
 
     def _finish_background_registration(
         self,
@@ -359,14 +369,15 @@ class ThermometryController:
             return
         self._close_motion_dialog()
         self._restore_cursor()
-        self._set_calc_button_enabled(True)
         if self._motion_cancelled:
             self.view.update_status("Motion correction cancelled")
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             return
         if snapshot != self._image_snapshot():
             self.view.show_error(
                 "Images changed during motion correction. The correction was discarded."
             )
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             return
         if error_message is not None:
             self.model.registration_result = None
@@ -377,12 +388,13 @@ class ThermometryController:
             use_registration = self._accept_registration(result)
             if not use_registration:
                 self.view.show_error("Motion correction failed. Proceeding without it.")
-        self._show_temperature_result(
+        produced = bool(self._show_temperature_result(
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
             use_registration,
-        )
+        ))
+        commit(self.view, Event.MOTION_SETTLED, produced_temperature=produced)
 
     def _accept_registration(self, result):
         if result.status == "failed":
@@ -454,7 +466,7 @@ class ThermometryController:
         self._motion_generation = getattr(self, "_motion_generation", 0) + 1
         self._close_motion_dialog()
         self._restore_cursor()
-        self._set_calc_button_enabled(True)
+        commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
         if hasattr(self.view, "update_status"):
             self.view.update_status("Cancelling motion correction...")
 
@@ -478,11 +490,6 @@ class ThermometryController:
             QApplication.restoreOverrideCursor()
         self._wait_cursor = False
 
-    def _set_calc_button_enabled(self, enabled):
-        button = getattr(self.view, "calc_button", None)
-        if button is not None:
-            button.setEnabled(enabled)
-        
     def reset_data(self):
         """Handle reset request."""
         self.model.clear_data()
@@ -644,7 +651,7 @@ class ThermometryController:
         and the next volume as the comparison.  Cinema keeps every sequence
         frame, time-sorted, and its first frame is the reference.
         """
-        if self.view.sequence_busy:
+        if view_sequence_busy(self.view):
             self.view.show_error(
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before loading another sequence."
@@ -767,6 +774,16 @@ class ThermometryController:
         self._load_or_clear(self.load_imag1, reference_imag, "imag1")
         self._load_or_clear(self.load_real2, moving_real, "real2")
         self._load_or_clear(self.load_imag2, moving_imag, "imag2")
+        images_ready = (
+            self.model.real1 is not None
+            and self.model.imag1 is not None
+            and self.model.real2 is not None
+            and self.model.imag2 is not None
+        )
+        commit(
+            self.view,
+            Event.DATA_LOADED if images_ready else Event.DATA_INCOMPLETE,
+        )
         missing = []
         if self.model.real1 is None:
             missing.append("real reference")

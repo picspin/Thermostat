@@ -2,7 +2,8 @@
 
 These tests use fake views or an offscreen QApplication.  They do not
 require a display server.  One test constructs the real window offscreen
-to pin the initial value of sequence_busy; the rest do not.
+to pin that sequence_busy is derived from the phase and is not stored
+on the instance.  The rest do not.
 """
 
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from mvc.controllers.advanced_features_controller import AdvancedFeaturesController
 from mvc.controllers.thermometry_controller import ThermometryController
+from mvc.models.app_state import AppState, Phase
 from mvc.views.thermometry_view import ThermometryView
 
 
@@ -532,7 +534,7 @@ def test_running_cinema_refuses_reload_and_recalculation(monkeypatch):
     assert "calculating a temperature" in view.errors[-1]
 
     folder_view = ThermometryView.__new__(ThermometryView)
-    folder_view.sequence_busy = True
+    folder_view.app_state = AppState(phase=Phase.CINEMA_RUNNING)
     folder_view.errors = []
     folder_view.show_error = folder_view.errors.append
     folder_view.on_batch_load_folders()
@@ -541,8 +543,10 @@ def test_running_cinema_refuses_reload_and_recalculation(monkeypatch):
     cinema._cinema_finished(["frame"])
     assert view.sequence_busy is False
     assert view.load_sequence_button.enabled is True
-    # Motion correction had already disabled Calculate; Cinema must not turn it back on.
-    assert view.calc_button.enabled is False
+    # No job is left.  Cinema must not write back the disabled snapshot it
+    # used to take when the sequence started.
+    assert view.calc_button.enabled is True
+    assert not hasattr(cinema, "_sequence_button_state")
 
 
 _QT_APP = None
@@ -559,90 +563,206 @@ def _app():
 
 
 def test_sequence_busy_starts_false():
-    """A window that has never run Cinema can be read without getattr."""
+    """A window that has never run Cinema reports idle from the phase.
+
+    The flag is not an instance attribute.  Reading it must not need getattr.
+    """
     _app()
     view = ThermometryView()
     try:
+        assert isinstance(ThermometryView.sequence_busy, property)
+        assert "sequence_busy" not in view.__dict__
         assert view.sequence_busy is False
+        assert view.app_state.phase is Phase.EMPTY
+        assert view.calc_button.isEnabled()
+        assert view.load_sequence_button.isEnabled()
+        assert "already running" not in view.calc_button.toolTip()
     finally:
         view.close()
 
 
-def _cinema_with_disabled_calc(monkeypatch):
-    """Start Cinema while Calculate is already disabled, as motion correction does."""
-    _install_widget_fakes(monkeypatch)
-    view = _StatusView()
-    view.all_real_files = ["r0", "r1"]
-    view.all_imag_files = ["i0", "i1"]
-    view.original_temp_input = _Spin()
-    view.gaussian_filter_checkbox = _Checked(False)
-    view.b0_correction_checkbox = _Checked(False)
-    view.motion_correction_checkbox = _Checked(False)
-    view.load_baseline_button = _Button(enabled=True)
-    view.load_sequence_button = _Button(enabled=True)
-    view.calc_button = _Button(enabled=False)
+class _GateView(_StatusView):
+    """Buttons plus the inputs Cinema reads.  Enablement comes from the phase."""
 
+    def __init__(self):
+        super().__init__()
+        self.load_baseline_button = _Button()
+        self.load_sequence_button = _Button()
+        self.calc_button = _Button()
+        self.cinema_button = _Button()
+        self.original_temp_input = _Spin()
+        self.gaussian_filter_checkbox = _Checked(False)
+        self.b0_correction_checkbox = _Checked(False)
+        self.motion_correction_checkbox = _Checked(False)
+        self.all_real_files = ["r0", "r1"]
+        self.all_imag_files = ["i0", "i1"]
+        self.temperature_updates = []
+
+    def update_temperature_display(self, temperature_map):
+        self.temperature_updates.append(temperature_map)
+
+
+class _TempModel:
+    def __init__(self):
+        import numpy as np
+
+        self.real1 = np.ones((4, 4))
+        self.imag1 = np.zeros((4, 4))
+        self.real2 = np.full((4, 4), 2.0)
+        self.imag2 = np.full((4, 4), 3.0)
+        self.temperature_map = np.zeros((4, 4))
+        self.registration_result = None
+        self.calc_kwargs = None
+        self.pixel_spacing_mm = None
+
+    def calculate_temperature(self, **kwargs):
+        self.calc_kwargs = kwargs
+        return True
+
+
+class _BlockingRegistrar:
+    def __init__(self):
+        import threading
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def register_complex(self, **_kwargs):
+        import numpy as np
+
+        from mvc.models.registration import RegistrationConfig, RegistrationResult
+
+        self.started.set()
+        assert self.release.wait(3)
+        return RegistrationResult(
+            warped_real=np.full((4, 4), 4.0),
+            warped_imag=np.full((4, 4), 5.0),
+            transform=object(),
+            config=RegistrationConfig(),
+            metric_name="MattesMutualInformation",
+            final_metric=-0.2,
+            dice=0.95,
+            iterations=4,
+            stop_condition="converged",
+            elapsed_s=0.01,
+        )
+
+
+def _pump(predicate, timeout=3.0):
+    import time
+
+    app = _app()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _overlap(monkeypatch):
+    """Motion job blocked, then Cinema started on the same view."""
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    _app()
+    _install_widget_fakes(monkeypatch)
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _FakeProgress)
+    view = _GateView()
+    registrar = _BlockingRegistrar()
+    thermo = ThermometryController.__new__(ThermometryController)
+    thermo.model = _TempModel()
+    thermo.view = view
+    thermo.registrar = registrar
+    thermo.registration_config = RegistrationConfig()
     cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
     cinema.view = view
-    cinema.registrar = None
-    cinema.registration_config = None
+    cinema.registrar = registrar
+    cinema.registration_config = thermo.registration_config
     cinema._cinema_stop = None
     cinema._cinema_job = _Job()
-    cinema.generate_cinema()
-    return cinema, view
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    try:
+        assert registrar.started.wait(3)
+        assert view.calc_button.enabled is False
+        assert view.app_state.phase is Phase.MOTION_RUNNING
+        cinema.generate_cinema()
+        assert view.sequence_busy is True
+        assert view.calc_button.enabled is False
+        assert view.load_sequence_button.enabled is False
+    except Exception:
+        registrar.release.set()
+        if getattr(thermo, "_motion_job", None) is not None:
+            _pump(lambda: not thermo._motion_job.running())
+        raise
+    return view, thermo, cinema, registrar
 
 
-def test_cinema_keeps_calc_enabled_after_motion_finishes(monkeypatch):
-    """Motion completion re-enables Calculate; Cinema must not disable it again."""
-    cinema, view = _cinema_with_disabled_calc(monkeypatch)
-
-    assert view.sequence_busy is True
-    assert view.load_baseline_button.enabled is False
-    assert view.load_sequence_button.enabled is False
-    assert view.calc_button.enabled is False
-
-    thermo = ThermometryController.__new__(ThermometryController)
-    thermo.view = view
-    thermo.model = _LoadModel()
-    thermo._motion_generation = 3
-    thermo._motion_cancelled = False
-    # Real finish callback. A stale snapshot returns after the button write
-    # and does not calculate a temperature.
-    thermo._finish_background_registration(
-        None,
-        None,
-        37.0,
-        False,
-        False,
-        ("stale", "snapshot"),
-        3,
-    )
-    assert view.calc_button.enabled is True
-    assert any("Images changed" in message for message in view.errors)
-
-    cinema._cinema_finished(["frame"])
-    assert view.sequence_busy is False
-    assert view.calc_button.enabled is True
-    assert view.load_baseline_button.enabled is True
-    assert view.load_sequence_button.enabled is True
+def _release_motion(thermo, registrar):
+    registrar.release.set()
+    assert _pump(lambda: not thermo._motion_job.running())
+    if getattr(thermo, "_wait_cursor", False):
+        thermo._restore_cursor()
 
 
-def test_cinema_keeps_calc_enabled_after_motion_cancel(monkeypatch):
-    """Motion cancel re-enables Calculate; a failed Cinema must not disable it again."""
-    cinema, view = _cinema_with_disabled_calc(monkeypatch)
+def test_calc_enabled_when_motion_finishes_before_cinema_ends(monkeypatch):
+    """#37: motion completes during Cinema, then Cinema ends with no job left."""
+    view, thermo, cinema, registrar = _overlap(monkeypatch)
+    try:
+        registrar.release.set()
+        assert _pump(lambda: thermo.model.calc_kwargs is not None)
+        assert not thermo._motion_job.running()
+        # Cinema is still the phase, so Calculate is not turned on early and
+        # then snapped back off.
+        assert view.sequence_busy is True
+        assert view.calc_button.enabled is False
+        assert view.app_state.phase is Phase.CINEMA_RUNNING
+        assert view.app_state.motion_pending is False
+        cinema._cinema_finished(["frame"])
+        assert view.sequence_busy is False
+        assert not thermo._motion_job.running()
+        assert view.calc_button.enabled is True
+        assert view.load_sequence_button.enabled is True
+        assert view.app_state.phase is Phase.READY
+        assert not hasattr(cinema, "_sequence_button_state")
+    finally:
+        _release_motion(thermo, registrar)
 
-    assert view.sequence_busy is True
-    assert view.load_baseline_button.enabled is False
-    assert view.load_sequence_button.enabled is False
-    assert view.calc_button.enabled is False
 
-    thermo = ThermometryController.__new__(ThermometryController)
-    thermo.view = view
-    thermo._cancel_motion_correction()
-    assert view.calc_button.enabled is True
+def test_calc_enabled_when_motion_is_cancelled_during_cinema(monkeypatch):
+    """#37: cancelling motion during Cinema must not leave Calculate disabled."""
+    view, thermo, cinema, registrar = _overlap(monkeypatch)
+    try:
+        thermo._cancel_motion_correction()
+        assert view.sequence_busy is True
+        assert view.calc_button.enabled is False
+        assert view.app_state.motion_pending is False
+        registrar.release.set()
+        assert _pump(lambda: not thermo._motion_job.running())
+        assert thermo.model.calc_kwargs is None
+        cinema._cinema_failed("stopped")
+        assert view.sequence_busy is False
+        assert not thermo._motion_job.running()
+        assert view.calc_button.enabled is True
+        assert view.load_sequence_button.enabled is True
+        assert view.app_state.phase is Phase.LOADED
+    finally:
+        _release_motion(thermo, registrar)
 
-    cinema._cinema_failed("boom")
-    assert view.sequence_busy is False
-    assert view.calc_button.enabled is True
-    assert view.load_baseline_button.enabled is True
-    assert view.load_sequence_button.enabled is True
+
+def test_calc_stays_disabled_if_cinema_ends_while_motion_is_still_running(monkeypatch):
+    view, thermo, cinema, registrar = _overlap(monkeypatch)
+    try:
+        cinema._cinema_finished(None)
+        assert view.sequence_busy is False
+        assert view.app_state.phase is Phase.MOTION_RUNNING
+        assert view.calc_button.enabled is False
+        assert thermo._motion_job.running()
+        registrar.release.set()
+        assert _pump(lambda: thermo.model.calc_kwargs is not None)
+        assert not thermo._motion_job.running()
+        assert view.calc_button.enabled is True
+        assert view.app_state.phase is Phase.READY
+    finally:
+        _release_motion(thermo, registrar)
