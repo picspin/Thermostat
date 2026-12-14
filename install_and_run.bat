@@ -31,7 +31,7 @@ if %errorlevel% equ 0 (
     echo.
     python run.py
 ) else (
-    echo Python not found! Please install Python 3.7 or later.
+    echo Python not found! Please install Python 3.11 or later.
     pause
     exit /b 1
 )
@@ -41,7 +41,7 @@ pause
 @REM :: 检查Python是否已安装
 @REM python --version >nul 2>&1
 @REM if %errorlevel% neq 0 (
-@REM     echo 错误: 未找到Python。请安装Python 3.7或更高版本。
+@REM     echo 错误: 未找到Python。请安装Python 3.11或更高版本。
 @REM     pause
 @REM     exit /b 1
 @REM )

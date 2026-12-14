@@ -5,7 +5,7 @@ echo "=============================="
 
 # 检查Python是否已安装
 if ! command -v python3 &> /dev/null; then
-    echo "错误: 未找到Python。请安装Python 3.7或更高版本。"
+    echo "错误: 未找到Python。请安装Python 3.11或更高版本。"
     exit 1
 fi
 

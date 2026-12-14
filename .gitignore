@@ -3,6 +3,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# Unreferenced sample outputs. Not documentation assets.
+/Output/
+/delta_temperature.jpg
+/delta_temperature2.jpg
+
 # Desktop build artifacts — never commit exe, app, zip, dmg, build or dist.
 # PyInstaller writes a spec next to a one-off local build; ignore those.
 # packaging/mr_thermometry.spec is the checked-in command CI and local builds share.
