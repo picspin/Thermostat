@@ -115,6 +115,12 @@ class ImportResult:
     notes: list = field(default_factory=list)
     # ``real_imaginary`` or ``magnitude_phase`` once a family is chosen.
     family: str = ""
+    # Aligned with ``real_sources``.  None for a single-echo frame, or a
+    # list of ``(te_ms, real_source, imag_source)`` including the primary
+    # echo when several echoes share that time and slice.
+    echo_stacks: list = field(default_factory=list)
+    echo_count: int = 1
+    echo_times_ms: list = field(default_factory=list)
 
 
 @dataclass
@@ -126,6 +132,9 @@ class _DicomItem:
     order: int
     image_type: str
     component: str
+    echo_time: object = None
+    echo_number: object = None
+    slice_key: object = None
 
 
 def import_sequences(paths, component_pair=None):
@@ -182,9 +191,20 @@ def import_sequences(paths, component_pair=None):
                 order=order,
                 image_type=image_type,
                 component=component,
+                echo_time=_echo_time(dataset),
+                echo_number=_echo_number(dataset),
+                slice_key=_slice_key(dataset),
             )
         )
-    real_paths, imag_paths, problems, notes, family = _dicom_sources(dicom_items)
+    (
+        real_paths,
+        imag_paths,
+        problems,
+        notes,
+        family,
+        echo_stacks,
+        echo_times,
+    ) = _dicom_sources(dicom_items)
     result.problems.extend(problems)
     result.notes.extend(notes)
     if family:
@@ -203,12 +223,204 @@ def import_sequences(paths, component_pair=None):
             "selected together. They were not combined into one time series. "
             "Import one source at a time."
         )
-        return _finish_import(result)
+        return _annotate_echoes(_finish_import(result))
     if not result.family and (nifti_real or nifti_imag):
         result.family = _nifti_family(nifti_real, nifti_imag, loose, component_pair)
     result.real_sources = nifti_real + real_paths
     result.imag_sources = nifti_imag + imag_paths
-    return _finish_import(result)
+    result.echo_stacks = [None] * len(nifti_real) + list(echo_stacks)
+    result.echo_times_ms = list(echo_times)
+    return _annotate_echoes(_finish_import(result))
+
+
+def _annotate_echoes(result):
+    """Record whether the imported frames are single-echo or multi-echo.
+
+    An empty import is left alone so this note is not promoted into a
+    hard problem.
+    """
+
+    if not result.real_sources and not result.imag_sources:
+        return result
+    stacks = [stack for stack in result.echo_stacks if stack]
+    if not stacks:
+        result.echo_count = 1
+        result.notes.append(
+            ("echo", "Single-echo series. Water–fat calibration is not available.")
+        )
+        return result
+    result.echo_count = max(len(stack) for stack in stacks)
+    shown = ", ".join(f"{te:g}" for te in result.echo_times_ms) or "unknown"
+    result.notes.append(
+        (
+            "echo",
+            f"Multi-echo series: {result.echo_count} echoes (TE {shown} ms). "
+            "Temperature uses the earliest echo number "
+            "(shortest TE when the echo number is absent). "
+            "Water–fat calibration can be selected. "
+            "Different echoes at the same time are not Cinema frames.",
+        )
+    )
+    return result
+
+
+def _echo_time(dataset):
+    if dataset is None:
+        return None
+    value = getattr(dataset, "EchoTime", None)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _echo_number(dataset):
+    value = getattr(dataset, "EchoNumbers", None)
+    if value is None:
+        value = getattr(dataset, "EchoNumber", None)
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (list, tuple)):
+            if not value:
+                return None
+            return int(value[0])
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slice_key(dataset):
+    if dataset is None:
+        return None
+    location = getattr(dataset, "SliceLocation", None)
+    if location is not None:
+        try:
+            return ("loc", round(float(location), 3))
+        except (TypeError, ValueError):
+            pass
+    position = getattr(dataset, "ImagePositionPatient", None)
+    if position is not None and len(position) >= 3:
+        try:
+            return ("pos", tuple(round(float(value), 2) for value in position))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _pair_from_items(real_item, imag_item):
+    return {
+        "real": real_item.path,
+        "imag": imag_item.path,
+        "time_key": real_item.sort_key,
+        "echo_time": real_item.echo_time,
+        "echo_number": real_item.echo_number,
+        "slice_key": real_item.slice_key,
+    }
+
+
+def _pair_from_loaded(real_frame, imag_frame):
+    header = getattr(real_frame, "dataset", None) or getattr(imag_frame, "dataset", None)
+    return {
+        "real": real_frame,
+        "imag": imag_frame,
+        "time_key": _dicom_sort_key(header) if header is not None else (2, 0.0),
+        "echo_time": _echo_time(header),
+        "echo_number": _echo_number(header),
+        "slice_key": _slice_key(header),
+    }
+
+
+def _sources_from_pairs(pairs):
+    if not pairs:
+        return [], [], [], []
+    primaries, stacks, times = collapse_echo_pairs(pairs)
+    return (
+        [pair["real"] for pair in primaries],
+        [pair["imag"] for pair in primaries],
+        stacks,
+        times,
+    )
+
+
+def collapse_echo_pairs(pairs):
+    """Collapse same-time, same-slice echoes into one temperature frame.
+
+    A pair with no echo identity is never merged.  The same echo identity
+    repeated in one group (two slices that cannot be told apart, or a
+    duplicate file) is not merged either.  The primary echo is the lowest
+    EchoNumber, then the shortest TE.
+
+    Returns ``(primaries, stacks, echo_times_ms)``.  ``stacks[i]`` is None
+    for a single-echo frame, or a list of ``(te_ms, real, imag)`` including
+    the primary when that time point has several echoes.
+    """
+
+    groups = []
+    index = {}
+    for pair in pairs:
+        identity = pair.get("echo_number")
+        if identity is None:
+            identity = pair.get("echo_time")
+        if identity is None:
+            groups.append([pair])
+            continue
+        key = (pair.get("time_key"), pair.get("slice_key"))
+        slot = index.get(key)
+        if slot is None:
+            index[key] = len(groups)
+            groups.append([pair])
+        else:
+            groups[slot].append(pair)
+
+    primaries = []
+    stacks = []
+    times = []
+    for group in groups:
+        if not _group_is_multi_echo(group):
+            for pair in group:
+                primaries.append(pair)
+                stacks.append(None)
+            continue
+        ordered = sorted(group, key=_echo_sort_key)
+        primaries.append(ordered[0])
+        stack = []
+        for pair in ordered:
+            te = pair.get("echo_time")
+            stack.append((te, pair["real"], pair["imag"]))
+            if te is not None and te not in times:
+                times.append(te)
+        stacks.append(stack)
+    return primaries, stacks, times
+
+
+def _group_is_multi_echo(group):
+    if len(group) < 2:
+        return False
+    identities = []
+    for pair in group:
+        identity = pair.get("echo_number")
+        if identity is None:
+            identity = pair.get("echo_time")
+        if identity is None:
+            return False
+        identities.append(identity)
+    if len(set(identities)) < 2:
+        return False
+    if len(identities) != len(set(identities)):
+        return False
+    return True
+
+
+def _echo_sort_key(pair):
+    number = pair.get("echo_number")
+    te = pair.get("echo_time")
+    return (
+        number if number is not None else 10**9,
+        te if te is not None else 10**9,
+    )
 
 
 def _finish_import(result):
@@ -576,13 +788,20 @@ def _dicom_sources(items):
                  "Did not use magnitude/phase: "
                  f"{names}.")
             )
-        return (
-            [item.path for item in _sort_items(reals)],
-            [item.path for item in _sort_items(imags)],
-            problems,
-            notes,
-            "real_imaginary" if (reals or imags) else "",
-        )
+        reals_sorted = _sort_items(reals)
+        imags_sorted = _sort_items(imags)
+        family = "real_imaginary" if (reals or imags) else ""
+        if len(reals_sorted) == len(imags_sorted):
+            pairs = [
+                _pair_from_items(reals_sorted[index], imags_sorted[index])
+                for index in range(len(reals_sorted))
+            ]
+            real_sources, imag_sources, stacks, times = _sources_from_pairs(pairs)
+        else:
+            real_sources = [item.path for item in reals_sorted]
+            imag_sources = [item.path for item in imags_sorted]
+            stacks, times = [], []
+        return real_sources, imag_sources, problems, notes, family, stacks, times
     if phase_balanced or mags or phases:
         if reals or imags:
             names = ", ".join(item.filename for item in reals + imags)
@@ -595,8 +814,24 @@ def _dicom_sources(items):
         real_sources, imag_sources, problems = _magnitude_phase_sources(
             _sort_items(mags), _sort_items(phases), problems
         )
-        return real_sources, imag_sources, problems, notes, "magnitude_phase"
-    return [], [], problems, notes, ""
+        if len(real_sources) == len(imag_sources):
+            pairs = [
+                _pair_from_loaded(real_sources[index], imag_sources[index])
+                for index in range(len(real_sources))
+            ]
+            real_sources, imag_sources, stacks, times = _sources_from_pairs(pairs)
+        else:
+            stacks, times = [], []
+        return (
+            real_sources,
+            imag_sources,
+            problems,
+            notes,
+            "magnitude_phase",
+            stacks,
+            times,
+        )
+    return [], [], problems, notes, "", [], []
 
 
 def _magnitude_phase_sources(mags, phases, problems):

@@ -9,6 +9,217 @@ from scipy.ndimage import zoom
 from PyQt5.QtCore import QObject, pyqtSignal
 from mvc.models.sequence_import import LoadedFrame
 
+# Fat is about 3.5 ppm below water.  This is only used to recognise
+# fat voxels for a drift reference.  It is not a Dixon reconstruction
+# and it does not enter the PRF formula.
+_FAT_CHEMICAL_SHIFT_PPM = -3.5
+_MIN_REFERENCE_PIXELS = 12
+
+
+def read_component_array(source):
+    """Real or imaginary pixels from a DICOM path or a LoadedFrame."""
+
+    if isinstance(source, LoadedFrame):
+        return np.array(source.array, dtype=float, copy=True)
+    dataset = pydicom.dcmread(source)
+    return np.asarray(dataset.pixel_array, dtype=float)
+
+
+def load_echo_stack(stack):
+    """Decode one time point's echoes.  None unless at least two echoes load.
+
+    Each item is ``(te_ms, real_source, imag_source)``.  A failure drops
+    the whole stack so a partial echo pair cannot be treated as fat/water.
+    """
+
+    if not stack or len(stack) < 2:
+        return None
+    loaded = []
+    for item in stack:
+        te, real_source, imag_source = item
+        try:
+            real = read_component_array(real_source)
+            imag = read_component_array(imag_source)
+        except Exception:
+            return None
+        if real.shape != imag.shape:
+            return None
+        loaded.append((None if te is None else float(te), real, imag))
+    if len(loaded) < 2:
+        return None
+    return loaded
+
+
+def _minimum_reference_pixels(order):
+    coefficients = 3 if int(order) == 1 else 6
+    return max(_MIN_REFERENCE_PIXELS, 3 * coefficients)
+
+
+def _wrap_phase(phase):
+    return np.angle(np.exp(1j * np.asarray(phase, dtype=float)))
+
+
+def drift_reference_mask(signal_mask, exclude=None, border_fraction=0.15):
+    """High-signal tissue that is assumed not to be the heated target.
+
+    A drawn ROI is the heated region and is left out of the fit.  With no
+    ROI, the outer high-signal band is used (peripheral tissue, which is
+    also where an edge water phantom usually sits).  The whole tissue mask
+    is not the reference: a fit there subtracts real heating.
+    """
+
+    from scipy.ndimage import binary_erosion
+
+    signal = np.asarray(signal_mask, dtype=bool)
+    if signal.ndim != 2 or not np.any(signal):
+        return None
+    excluded = None
+    if exclude is not None:
+        excluded = np.asarray(exclude, dtype=bool)
+        if excluded.shape != signal.shape or not np.any(excluded):
+            excluded = None
+    if excluded is not None:
+        reference = signal & ~excluded
+    else:
+        radius = max(1, int(round(border_fraction * min(signal.shape))))
+        reference = signal & ~binary_erosion(signal, iterations=radius)
+    if np.count_nonzero(reference) < _MIN_REFERENCE_PIXELS:
+        return None
+    return reference
+
+
+def subtract_polynomial_drift(phase_diff, mask, order):
+    """Subtract a 1st or 2nd order polynomial fitted only on ``mask``.
+
+    Returns None when the reference is too small or the fit fails, so the
+    caller can keep the original phase.  The PRF conversion is not done here.
+    """
+
+    try:
+        order = 1 if int(order) == 1 else 2
+    except (TypeError, ValueError):
+        order = 2
+    phase = np.asarray(phase_diff, dtype=float)
+    reference = np.asarray(mask, dtype=bool)
+    if phase.ndim != 2 or reference.shape != phase.shape:
+        return None
+    if np.count_nonzero(reference) < _minimum_reference_pixels(order):
+        return None
+    rows, cols = phase.shape
+    y_idx, x_idx = np.mgrid[0:rows, 0:cols]
+    x_norm = (x_idx - (cols - 1) / 2.0) / (cols / 2.0)
+    y_norm = (y_idx - (rows - 1) / 2.0) / (rows / 2.0)
+    columns = [
+        np.ones(np.count_nonzero(reference)),
+        x_norm[reference],
+        y_norm[reference],
+    ]
+    if order == 2:
+        columns.extend([
+            x_norm[reference] ** 2,
+            x_norm[reference] * y_norm[reference],
+            y_norm[reference] ** 2,
+        ])
+    basis = np.column_stack(columns)
+    observed = phase[reference]
+    if observed.size > 8000:
+        picked = np.random.default_rng(0).choice(observed.size, 8000, replace=False)
+        basis = basis[picked]
+        observed = observed[picked]
+    coefficients, _, _, _ = np.linalg.lstsq(basis, observed, rcond=None)
+    surface = (
+        coefficients[0]
+        + coefficients[1] * x_norm
+        + coefficients[2] * y_norm
+    )
+    if order == 2:
+        surface = (
+            surface
+            + coefficients[3] * x_norm ** 2
+            + coefficients[4] * x_norm * y_norm
+            + coefficients[5] * y_norm ** 2
+        )
+    return phase - surface
+
+
+def _fat_echo_pair(echoes, b0, gamma_mhz_per_t):
+    """Two echoes whose fat/water phase step is usable, or None.
+
+    The step has to be large enough to tell fat from water and far enough
+    from ±π that noise does not flip the label.  This is not IDEAL.
+    """
+
+    usable = []
+    for te, real, imag in echoes:
+        if te is None:
+            continue
+        real = np.asarray(real, dtype=float)
+        imag = np.asarray(imag, dtype=float)
+        if real.shape != imag.shape:
+            continue
+        usable.append((float(te), real + 1j * imag))
+    if len(usable) < 2 or b0 is None:
+        return None
+    frequency_hz = (
+        _FAT_CHEMICAL_SHIFT_PPM * 1e-6 * float(gamma_mhz_per_t) * 1e6 * float(b0)
+    )
+    best = None
+    for index in range(len(usable)):
+        for other in range(index + 1, len(usable)):
+            te_a, image_a = usable[index]
+            te_b, image_b = usable[other]
+            if te_b < te_a:
+                te_a, image_a, te_b, image_b = te_b, image_b, te_a, image_a
+            delta_te_s = (te_b - te_a) / 1000.0
+            if delta_te_s <= 0.0:
+                continue
+            expected = float(_wrap_phase(2.0 * np.pi * frequency_hz * delta_te_s))
+            separation = abs(expected)
+            if separation < 0.4 or separation > 2.6:
+                continue
+            if best is None or separation > best[0]:
+                best = (separation, image_a, image_b, expected)
+    if best is None:
+        return None
+    _, image_a, image_b, expected = best
+    return image_a, image_b, expected
+
+
+def fat_reference_mask(echoes, b0, signal_mask, gamma_mhz_per_t=42.58):
+    """Fat voxels to use as a drift reference, or ``(None, reason)``.
+
+    Fat is where the inter-echo phase is closer to the −3.5 ppm step than
+    to zero.  The mask is not a water image and is not a temperature.
+    """
+
+    if not echoes or len(echoes) < 2:
+        return None, (
+            "Water–fat calibration was not applied: "
+            "a multi-echo series with at least two echoes is required."
+        )
+    pair = _fat_echo_pair(echoes, b0, gamma_mhz_per_t)
+    if pair is None:
+        return None, (
+            "Water–fat calibration was not applied: "
+            "echo times are missing or their spacing does not separate fat from water."
+        )
+    image_a, image_b, expected = pair
+    signal = np.asarray(signal_mask, dtype=bool)
+    if image_a.shape != signal.shape or image_b.shape != signal.shape:
+        return None, (
+            "Water–fat calibration was not applied: the echo images differ in shape."
+        )
+    delta_phase = np.angle(image_b * np.conj(image_a))
+    fat_error = np.abs(_wrap_phase(delta_phase - expected))
+    water_error = np.abs(_wrap_phase(delta_phase))
+    fat = signal & (fat_error + 0.15 < water_error) & (fat_error < 0.7)
+    if np.count_nonzero(fat) < _MIN_REFERENCE_PIXELS:
+        return None, (
+            "Water–fat calibration was not applied: too few fat-reference voxels."
+        )
+    return fat, None
+
+
 class ThermometryModel(QObject):
     # Define signals
     temperature_updated = pyqtSignal(object)  # Signal to emit when temperature map is updated
@@ -44,6 +255,12 @@ class ThermometryModel(QObject):
         # low-signal voxels are still present there, and this mask only marks
         # them.  None until a calculation succeeds.
         self.valid_temperature_mask = None
+        # Extra echoes of the reference and comparison time points.
+        # None, or a list of (te_ms, real, imag).  Single-echo leaves these
+        # empty.  They are not used unless fat-reference calibration is on.
+        self.baseline_echoes = None
+        self.current_echoes = None
+        self.drift_note = ""
         
         # 创建ROI保存目录
         self.roi_save_dir = os.path.join(os.path.expanduser("~"), ".mr_thermometry", "rois")
@@ -197,7 +414,7 @@ class ThermometryModel(QObject):
             print(f"Error loading B0 Map DICOM: {e}")
             return False
 
-    def calculate_temperature(self, original_temperature, apply_gaussian_filter=False, apply_b0_correction=False, use_registration=False, sigma=1.0):
+    def calculate_temperature(self, original_temperature, apply_gaussian_filter=False, apply_b0_correction=False, apply_drift_correction=False, use_registration=False, sigma=1.0, drift_order=2, apply_fat_reference=False, drift_exclude_mask=None):
         """Calculate temperature changes using PRF thermometry with improved filtering."""
         # A failed attempt must not leave the previous frame's low-signal mask.
         self.valid_temperature_mask = None
@@ -239,6 +456,20 @@ class ThermometryModel(QObject):
             
             # Calculate phase difference
             self.phase_diff = np.angle(complex2_norm * np.conj(complex1_norm))
+            
+            # Optional drift removal, before any other filter.  The phase
+            # is changed; the PRF formula, alpha, TE and B0 are not.
+            self.drift_note = ""
+            if apply_fat_reference or apply_drift_correction:
+                self.phase_diff = self._subtract_drift(
+                    self.phase_diff,
+                    valid_signal_mask,
+                    order=drift_order,
+                    apply_drift_correction=apply_drift_correction,
+                    apply_fat_reference=apply_fat_reference,
+                    exclude_mask=drift_exclude_mask,
+                    use_registration=use_registration,
+                )
             
             # Apply advanced Gaussian filtering if requested
             if apply_gaussian_filter:
@@ -372,6 +603,9 @@ class ThermometryModel(QObject):
         self.phase1 = None
         self.phase2 = None
         self.phase_diff = None
+        self.baseline_echoes = None
+        self.current_echoes = None
+        self.drift_note = ""
         self.dicom_header_info = ""
 
     def save_roi(self, name, points):
@@ -648,6 +882,109 @@ class ThermometryModel(QObject):
         except Exception as e:
             print(f"Error in improved B0 correction: {e}")
             return phase_diff  # Return uncorrected phase if correction fails
+
+    def _subtract_drift(
+        self,
+        phase_diff,
+        signal_mask,
+        order,
+        apply_drift_correction,
+        apply_fat_reference,
+        exclude_mask,
+        use_registration,
+    ):
+        """Subtract one polynomial.  Fat reference wins over the tissue ring.
+
+        Both options describe the same B0 drift.  Applying both would
+        subtract it twice, so a usable fat mask replaces the peripheral
+        fit.  A failed fat mask does not fall through onto the heated
+        voxels; drift correction may still use the constant-temperature
+        reference.
+        """
+
+        reference = None
+        fat_note = None
+        if apply_fat_reference:
+            reference, fat_note = self._fat_reference_mask(
+                signal_mask, use_registration
+            )
+        if reference is not None:
+            corrected = subtract_polynomial_drift(phase_diff, reference, order)
+            if corrected is None:
+                self.drift_note = (
+                    "Water–fat calibration was not applied: "
+                    "the fat reference was too small for the polynomial."
+                )
+                return phase_diff
+            order_label = 1 if int(order) == 1 else 2
+            self.drift_note = (
+                f"Fat internal reference: order-{order_label} polynomial "
+                "subtracted. The PRF formula was not changed."
+            )
+            return corrected
+        if apply_fat_reference and not apply_drift_correction:
+            self.drift_note = fat_note or (
+                "Water–fat calibration was not applied."
+            )
+            return phase_diff
+        if not apply_drift_correction:
+            return phase_diff
+        reference = drift_reference_mask(signal_mask, exclude_mask)
+        corrected = None
+        if reference is not None:
+            corrected = subtract_polynomial_drift(phase_diff, reference, order)
+        if corrected is None:
+            self.drift_note = (
+                "Background drift was not subtracted: the constant-temperature "
+                "reference is too small."
+            )
+            if fat_note:
+                self.drift_note = fat_note + " " + self.drift_note
+            return phase_diff
+        order_label = 1 if int(order) == 1 else 2
+        where = (
+            "outside the drawn ROI"
+            if exclude_mask is not None and np.any(exclude_mask)
+            else "on the outer high-signal band"
+        )
+        self.drift_note = (
+            f"Background drift: order-{order_label} polynomial subtracted "
+            f"{where}. The PRF formula was not changed."
+        )
+        if fat_note:
+            self.drift_note = fat_note + " " + self.drift_note
+        return corrected
+
+    def _fat_reference_mask(self, signal_mask, use_registration):
+        """Fat mask from the baseline echoes, else the comparison echoes.
+
+        Motion correction warps only the primary comparison image.  A fat
+        mask taken from unwarged comparison echoes would not line up with
+        that phase, so it is refused.
+        """
+
+        if self.baseline_echoes and len(self.baseline_echoes) >= 2:
+            return fat_reference_mask(
+                self.baseline_echoes,
+                self.b0,
+                signal_mask,
+                self.gyromagnetic_ratio,
+            )
+        if use_registration:
+            return None, (
+                "Water–fat calibration was not applied: motion correction "
+                "moved the comparison frame, and the baseline is not multi-echo."
+            )
+        if self.current_echoes and len(self.current_echoes) >= 2:
+            return fat_reference_mask(
+                self.current_echoes,
+                self.b0,
+                signal_mask,
+                self.gyromagnetic_ratio,
+            )
+        return None, (
+            "Water–fat calibration was not applied: no multi-echo frames are loaded."
+        )
 
     def _remove_temperature_outliers(self, mask, percentile_threshold=99.5):
         """Remove extreme temperature outliers while preserving anatomical features."""
