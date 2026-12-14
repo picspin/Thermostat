@@ -15,6 +15,13 @@ from matplotlib.patches import Polygon
 import numpy as np
 import os
 from datetime import datetime
+from mvc.models.app_state import (
+    Action,
+    AppState,
+    Phase,
+    block_reason,
+    enabled_actions,
+)
 from mvc.models.registration import (
     coarse_liver_checkbox_transition,
     registration_site_from_label,
@@ -140,9 +147,14 @@ class ThermometryView(QMainWindow):
         
         # Cinema uses the sequence lists.  Two-frame temperature prefers the
         # baseline lists when the user imported a separate reference.
+        # sequence_busy is derived from app_state (see the property).  It is
+        # not an instance attribute.
         self.all_real_files = []
         self.all_imag_files = []
-        self.sequence_busy = False
+        self.app_state = AppState()
+        self._base_tooltips = {}
+        self._cinema_hint_held = False
+        self._gated_actions = {}
         self.baseline_real_files = []
         self.baseline_imag_files = []
         self.import_role = "sequence"
@@ -151,6 +163,63 @@ class ThermometryView(QMainWindow):
         
         self.setup_connections()
         self.create_menu_bar()
+        self.apply_app_state(self.app_state)
+
+    @property
+    def sequence_busy(self):
+        """True while Cinema is running.  Derived from the phase, not stored."""
+        return self.app_state.phase is Phase.CINEMA_RUNNING
+
+    def apply_app_state(self, state):
+        """Refresh gated controls from ``state``.
+
+        Load, Calculate, and Cinema are enabled only here.  Other controls
+        (window level, the coarse-liver checkbox) are not part of this phase.
+        A disabled control's tooltip says why, so the user does not have to
+        click it and read an error.
+        """
+        self.app_state = state
+        enabled = enabled_actions(state)
+        buttons = {
+            Action.LOAD_BASELINE: self.load_baseline_button,
+            Action.LOAD_SEQUENCE: self.load_sequence_button,
+            Action.CALCULATE: self.calc_button,
+            Action.CINEMA: self.cinema_button,
+        }
+        for action, widget in buttons.items():
+            self._apply_gated_widget(widget, action, enabled)
+        for action, widgets in self._gated_actions.items():
+            for widget in widgets:
+                self._apply_gated_widget(widget, action, enabled)
+        self._apply_sequence_hint(state)
+
+    def _apply_gated_widget(self, widget, action, enabled):
+        key = id(widget)
+        if key not in self._base_tooltips:
+            tip = widget.toolTip() if hasattr(widget, "toolTip") else ""
+            self._base_tooltips[key] = tip
+        widget.setEnabled(action in enabled)
+        reason = block_reason(self.app_state, action)
+        if hasattr(widget, "setToolTip"):
+            widget.setToolTip(reason if reason else self._base_tooltips[key])
+
+    def _apply_sequence_hint(self, state):
+        label = getattr(self, "sequence_next_label", None)
+        if label is None:
+            return
+        if state.phase is Phase.CINEMA_RUNNING:
+            if not self._cinema_hint_held:
+                self._cinema_hint_text = label.text()
+                self._cinema_hint_held = True
+            label.setText(
+                "A temperature sequence is already running. "
+                "Wait for it to finish or cancel it before loading another "
+                "sequence or calculating a temperature."
+            )
+            return
+        if self._cinema_hint_held:
+            label.setText(self._cinema_hint_text)
+            self._cinema_hint_held = False
 
     def initUI(self):
         self.setWindowTitle('MR Thermometry GUI')
@@ -873,6 +942,11 @@ class ThermometryView(QMainWindow):
         reset_action = QAction('Reset All', self)
         reset_action.triggered.connect(self.on_reset)
         tools_menu.addAction(reset_action)
+        self._gated_actions = {
+            Action.LOAD_BASELINE: [load_baseline_action, batch_baseline_action],
+            Action.LOAD_SEQUENCE: [load_sequence_action, load_folders_action],
+            Action.CINEMA: [cinema_action],
+        }
 
     def reset_ui(self):
         """Reset the UI elements."""
