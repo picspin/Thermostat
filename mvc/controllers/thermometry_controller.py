@@ -3,6 +3,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QProgressDialog, QWidget
 from mvc.controllers.background_work import BackgroundCall
 from mvc.models.sequence_import import import_sequences
+from mvc.models.thermometry_model import load_echo_stack
 from mvc.models.registration import (
     SimpleITKRegistrar,
     body_part_from_view,
@@ -209,6 +210,9 @@ class ThermometryController:
                 "Missing required DICOM data. Please load all required DICOM files."
             )
             return
+        drift_order = drift_order_from_view(self.view)
+        apply_fat_reference = fat_reference_from_view(self.view)
+        drift_exclude_mask = drift_exclude_mask_from_view(self.view)
         if not apply_motion_correction:
             self.calculate_temperature(
                 original_temperature,
@@ -216,6 +220,9 @@ class ThermometryController:
                 apply_b0_correction,
                 apply_drift_correction=apply_drift_correction,
                 apply_motion_correction=False,
+                drift_order=drift_order,
+                apply_fat_reference=apply_fat_reference,
+                drift_exclude_mask=drift_exclude_mask,
             )
             return
         self._ensure_motion_job()
@@ -259,6 +266,9 @@ class ThermometryController:
                 apply_drift_correction,
                 snapshot,
                 generation,
+                drift_order=drift_order,
+                apply_fat_reference=apply_fat_reference,
+                drift_exclude_mask=drift_exclude_mask,
             ),
             lambda message: self._finish_background_registration(
                 None,
@@ -266,8 +276,12 @@ class ThermometryController:
                 original_temperature,
                 apply_gaussian,
                 apply_b0_correction,
+                apply_drift_correction,
                 snapshot,
                 generation,
+                drift_order=drift_order,
+                apply_fat_reference=apply_fat_reference,
+                drift_exclude_mask=drift_exclude_mask,
             ),
         )
 
@@ -284,7 +298,7 @@ class ThermometryController:
         base = config_for_body_part(self.registration_config, body)
         return with_coarse_liver_mask(base, requested)
 
-    def calculate_temperature(self, original_temperature, apply_gaussian, apply_b0_correction, apply_drift_correction=False, apply_motion_correction=False):
+    def calculate_temperature(self, original_temperature, apply_gaussian, apply_b0_correction, apply_drift_correction=False, apply_motion_correction=False, drift_order=2, apply_fat_reference=False, drift_exclude_mask=None):
         """Handle temperature calculation request.
 
         This path stays synchronous.  Direct callers and tests use it, and the
@@ -310,8 +324,11 @@ class ThermometryController:
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
-            apply_drift_correction=False,
+            apply_drift_correction=apply_drift_correction,
             use_registration=use_registration,
+            drift_order=drift_order,
+            apply_fat_reference=apply_fat_reference,
+            drift_exclude_mask=drift_exclude_mask,
         )
 
     def _show_temperature_result(
@@ -321,6 +338,9 @@ class ThermometryController:
         apply_b0_correction,
         apply_drift_correction,
         use_registration,
+        drift_order=2,
+        apply_fat_reference=False,
+        drift_exclude_mask=None,
     ):
         success = self.model.calculate_temperature(
             original_temperature=original_temperature,
@@ -328,20 +348,28 @@ class ThermometryController:
             apply_b0_correction=apply_b0_correction,
             apply_drift_correction=apply_drift_correction,
             use_registration=use_registration,
+            drift_order=drift_order,
+            apply_fat_reference=apply_fat_reference,
+            drift_exclude_mask=drift_exclude_mask,
         )
         
         if success:
             # Update the view with the temperature map
             self.view.update_temperature_display(self.model.temperature_map)
+            note = getattr(self.model, "drift_note", "") or ""
+            sticky = False
             if use_registration and self.model.registration_result is not None \
                     and self.model.registration_result.status == "warning":
                 warning = self._registration_status(self.model.registration_result)
-                self.view.update_status(
-                    "Temperature calculation complete. " + warning,
-                    timeout_ms=0,
-                )
+                message = "Temperature calculation complete. " + warning
+                sticky = True
             else:
-                self.view.update_status("Temperature calculation complete")
+                message = "Temperature calculation complete"
+            if note:
+                message = message + ". " + note
+            if "not applied" in note or "not subtracted" in note:
+                sticky = True
+            self.view.update_status(message, timeout_ms=0 if sticky else 5000)
         else:
             self.view.show_error("Temperature calculation failed")
 
@@ -355,6 +383,9 @@ class ThermometryController:
         apply_drift_correction,
         snapshot,
         generation,
+        drift_order=2,
+        apply_fat_reference=False,
+        drift_exclude_mask=None,
     ):
         """Apply a worker result on the GUI thread.  Cancel does not warp.
 
@@ -390,6 +421,9 @@ class ThermometryController:
             apply_b0_correction,
             apply_drift_correction,
             use_registration=use_registration,
+            drift_order=drift_order,
+            apply_fat_reference=apply_fat_reference,
+            drift_exclude_mask=drift_exclude_mask,
         )
 
     def _accept_registration(self, result):
@@ -680,6 +714,9 @@ class ThermometryController:
                 )
                 result.real_sources = list(result.real_sources[:1])
                 result.imag_sources = list(result.imag_sources[:1])
+                if result.echo_stacks:
+                    result.echo_stacks = list(result.echo_stacks[:1])
+                _refresh_echo_count(result)
         if result.problems:
             self.view.show_error("Could not identify image type:\n" + "\n".join(result.problems))
         if result.missing:
@@ -692,6 +729,8 @@ class ThermometryController:
             if kind == "family":
                 self.view.update_status("Loaded data type: " + message)
             elif kind == "baseline":
+                self.view.update_status(message)
+            elif kind == "echo":
                 self.view.update_status(message)
             else:
                 self.view.update_status("Skipped: " + message)
@@ -710,9 +749,13 @@ class ThermometryController:
         if role == "baseline":
             self.view.baseline_real_files = list(result.real_sources)
             self.view.baseline_imag_files = list(result.imag_sources)
+            self.view.baseline_echo_stacks = list(result.echo_stacks)
         else:
             self.view.all_real_files = list(result.real_sources)
             self.view.all_imag_files = list(result.imag_sources)
+            self.view.sequence_echo_stacks = list(result.echo_stacks)
+        if hasattr(self.view, "set_multi_echo"):
+            self.view.set_multi_echo(*_loaded_echo_summary(self.view))
         for path in result.b0_paths:
             self.load_b0_map(path)
         self._apply_two_frame()
@@ -761,16 +804,24 @@ class ThermometryController:
         baseline_imag = list(getattr(self.view, "baseline_imag_files", None) or [])
         sequence_real = list(getattr(self.view, "all_real_files", None) or [])
         sequence_imag = list(getattr(self.view, "all_imag_files", None) or [])
+        baseline_stacks = list(getattr(self.view, "baseline_echo_stacks", None) or [])
+        sequence_stacks = list(getattr(self.view, "sequence_echo_stacks", None) or [])
         if baseline_real or baseline_imag:
             reference_real = baseline_real[0] if baseline_real else None
             reference_imag = baseline_imag[0] if baseline_imag else None
             moving_real = sequence_real[0] if sequence_real else None
             moving_imag = sequence_imag[0] if sequence_imag else None
+            reference_stack = baseline_stacks[0] if baseline_stacks else None
+            moving_stack = sequence_stacks[0] if sequence_stacks else None
         else:
             reference_real = sequence_real[0] if len(sequence_real) >= 1 else None
             reference_imag = sequence_imag[0] if len(sequence_imag) >= 1 else None
             moving_real = sequence_real[1] if len(sequence_real) >= 2 else None
             moving_imag = sequence_imag[1] if len(sequence_imag) >= 2 else None
+            reference_stack = sequence_stacks[0] if sequence_stacks else None
+            moving_stack = sequence_stacks[1] if len(sequence_stacks) >= 2 else None
+        self.model.baseline_echoes = load_echo_stack(reference_stack)
+        self.model.current_echoes = load_echo_stack(moving_stack)
         self._load_or_clear(self.load_real1, reference_real, "real1")
         self._load_or_clear(self.load_imag1, reference_imag, "imag1")
         self._load_or_clear(self.load_real2, moving_real, "real2")
@@ -800,6 +851,70 @@ class ThermometryController:
         if not loader(source):
             setattr(self.model, attr, None)
             self.model.registration_result = None
+
+
+def drift_order_from_view(view):
+    """1 or 2.  Missing widget keeps the 2nd-order default."""
+
+    combo = getattr(view, "drift_order_combo", None)
+    if combo is None or not hasattr(combo, "currentData"):
+        return 2
+    value = combo.currentData()
+    return value if value in (1, 2) else 2
+
+
+def fat_reference_from_view(view):
+    """True only when the multi-echo checkbox is enabled and checked."""
+
+    box = getattr(view, "water_fat_checkbox", None)
+    if box is None or not hasattr(box, "isEnabled") or not box.isEnabled():
+        return False
+    return bool(box.isChecked())
+
+
+def drift_exclude_mask_from_view(view):
+    """Heated ROI to leave out of the drift fit.  None when the user has not drawn one."""
+
+    manager = getattr(view, "roi_manager", None)
+    if manager is None:
+        return None
+    points = getattr(manager, "roi_points", None) or []
+    if len(points) < 3:
+        return None
+    mask = getattr(manager, "mask", None)
+    if mask is None and hasattr(manager, "calculate_mask"):
+        try:
+            manager.calculate_mask()
+        except Exception:
+            return None
+        mask = getattr(manager, "mask", None)
+    if mask is None:
+        return None
+    array = np.asarray(mask, dtype=bool)
+    if array.ndim != 2 or not np.any(array):
+        return None
+    return array
+
+
+def _refresh_echo_count(result):
+    stacks = [stack for stack in result.echo_stacks if stack]
+    result.echo_count = max((len(stack) for stack in stacks), default=1)
+
+
+def _loaded_echo_summary(view):
+    """Echo count and TE list across the baseline and the comparison sequence."""
+
+    times = []
+    count = 1
+    for name in ("baseline_echo_stacks", "sequence_echo_stacks"):
+        for stack in getattr(view, name, None) or []:
+            if not stack:
+                continue
+            count = max(count, len(stack))
+            for te, _real, _imag in stack:
+                if te is not None and te not in times:
+                    times.append(te)
+    return count, times
 
 
 def _frame_summary(prefix, real_count, imag_count, b0_count, cinema=False, family=""):

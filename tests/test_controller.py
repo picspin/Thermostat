@@ -267,6 +267,23 @@ def test_calculate_temperature_without_motion_correction_does_not_register():
     assert model.calc_kwargs["use_registration"] is False
 
 
+def test_drift_correction_flag_is_forwarded():
+    controller, model, view, _ = _controller(_result())
+
+    controller.calculate_temperature(
+        37.0,
+        False,
+        False,
+        apply_drift_correction=True,
+        apply_motion_correction=False,
+        drift_order=1,
+    )
+
+    assert model.calc_kwargs["apply_drift_correction"] is True
+    assert model.calc_kwargs["drift_order"] == 1
+    assert view.temperature_updates
+
+
 class _Combo:
     def __init__(self, text):
         self._text = text

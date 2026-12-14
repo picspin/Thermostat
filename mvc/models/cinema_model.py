@@ -9,6 +9,13 @@ import cv2
 from datetime import datetime
 import gc
 from mvc.models.registration import RegistrationConfig, SimpleITKRegistrar
+from mvc.models.thermometry_model import load_echo_stack
+
+def _echo_stack_at(echo_stacks, index):
+    if not echo_stacks or index is None or index < 0 or index >= len(echo_stacks):
+        return None
+    return load_echo_stack(echo_stacks[index])
+
 
 def _reject_registration(result):
     """Return a short reason to drop a frame, or None to keep the warp.
@@ -65,7 +72,9 @@ class CinemaModel(QObject):
                                       apply_gaussian=False, apply_b0_correction=False,
                                       apply_drift_correction=False,
                                       apply_motion_correction=False, registrar=None,
-                                      registration_config=None, stop_event=None):
+                                      registration_config=None, stop_event=None,
+                                      drift_order=2, apply_fat_reference=False,
+                                      drift_exclude_mask=None, echo_stacks=None):
         """Calculate temperature maps for a sequence of real/imaginary file pairs.
 
         Motion correction is off unless ``apply_motion_correction`` is passed.
@@ -194,12 +203,16 @@ class CinemaModel(QObject):
                     use_registration = True
                 
                 # Calculate temperature
+                self._set_frame_echoes(echo_stacks, fixed_index, moving_index)
                 success = self.thermometry_model.calculate_temperature(
                     original_temperature=original_temperature,
                     apply_gaussian_filter=apply_gaussian,
                     apply_b0_correction=apply_b0_correction,
                     apply_drift_correction=apply_drift_correction,
                     use_registration=use_registration,
+                    drift_order=drift_order,
+                    apply_fat_reference=apply_fat_reference,
+                    drift_exclude_mask=drift_exclude_mask,
                 )
                 
                 if success and self.thermometry_model.temperature_map is not None:
@@ -216,6 +229,13 @@ class CinemaModel(QObject):
         # Emit completion signal with the sequence
         self.calculation_complete.emit(self.temperature_sequence)
         return self.temperature_sequence
+
+    def _set_frame_echoes(self, echo_stacks, fixed_index, moving_index):
+        """Attach this pair's extra echoes.  Single-echo frames clear them."""
+
+        model = self.thermometry_model
+        model.baseline_echoes = _echo_stack_at(echo_stacks, fixed_index)
+        model.current_echoes = _echo_stack_at(echo_stacks, moving_index)
 
     def _load_sequence_image(self, load, path, message):
         """Load one sequence image.  Failure records this frame as missing."""
