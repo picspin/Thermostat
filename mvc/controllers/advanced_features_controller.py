@@ -181,7 +181,8 @@ class AdvancedFeaturesController:
         """Block sequence reload and two-frame calculation while Cinema runs.
 
         The enabled state of those buttons is restored afterwards, including
-        a Calculate button that motion correction had already disabled.
+        a Calculate button that motion correction had already disabled. A
+        button that motion correction re-enabled during Cinema is left enabled.
         """
         self.view.sequence_busy = bool(busy)
         names = ("load_baseline_button", "load_sequence_button", "calc_button")
@@ -198,8 +199,14 @@ class AdvancedFeaturesController:
             return
         for name, enabled in getattr(self, "_sequence_button_state", {}).items():
             button = getattr(self.view, name, None)
-            if button is not None and hasattr(button, "setEnabled"):
-                button.setEnabled(enabled)
+            if button is None or not hasattr(button, "setEnabled"):
+                continue
+            # Motion correction may re-enable Calculate while Cinema is still
+            # running. Do not write the busy-start snapshot back over that.
+            is_enabled = getattr(button, "isEnabled", None)
+            if callable(is_enabled) and bool(is_enabled()):
+                continue
+            button.setEnabled(enabled)
         self._sequence_button_state = {}
 
     def _registration_config_for_run(self):
