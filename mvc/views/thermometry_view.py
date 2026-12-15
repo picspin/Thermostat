@@ -153,7 +153,7 @@ class ThermometryView(QMainWindow):
         self.all_imag_files = []
         self.app_state = AppState()
         self._base_tooltips = {}
-        self._cinema_hint_held = False
+        self._frame_counts = None
         self._gated_actions = {}
         self.baseline_real_files = []
         self.baseline_imag_files = []
@@ -183,15 +183,17 @@ class ThermometryView(QMainWindow):
         buttons = {
             Action.LOAD_BASELINE: self.load_baseline_button,
             Action.LOAD_SEQUENCE: self.load_sequence_button,
+            Action.LOAD_B0: self.load_b0_button,
             Action.CALCULATE: self.calc_button,
             Action.CINEMA: self.cinema_button,
+            Action.THERMOSTAT: self.thermostat_button,
         }
         for action, widget in buttons.items():
             self._apply_gated_widget(widget, action, enabled)
         for action, widgets in self._gated_actions.items():
             for widget in widgets:
                 self._apply_gated_widget(widget, action, enabled)
-        self._apply_sequence_hint(state)
+        self._render_sequence_next()
 
     def _apply_gated_widget(self, widget, action, enabled):
         key = id(widget)
@@ -203,23 +205,54 @@ class ThermometryView(QMainWindow):
         if hasattr(widget, "setToolTip"):
             widget.setToolTip(reason if reason else self._base_tooltips[key])
 
-    def _apply_sequence_hint(self, state):
-        label = getattr(self, "sequence_next_label", None)
-        if label is None:
-            return
-        if state.phase is Phase.CINEMA_RUNNING:
-            if not self._cinema_hint_held:
-                self._cinema_hint_text = label.text()
-                self._cinema_hint_held = True
-            label.setText(
+    def _sequence_next_text(self):
+        """Hint under the sequence buttons, from the phase and frame counts.
+
+        Cinema does not snapshot the previous sentence.  Leaving Cinema
+        renders this again from the counts ``set_frame_counts`` stored.
+        """
+        # A half-built QWidget raises from getattr before __init__.  Tests
+        # that only need the label read the instance dict.
+        state = self.__dict__.get("app_state")
+        phase = getattr(state, "phase", None)
+        if phase is Phase.CINEMA_RUNNING:
+            return (
                 "A temperature sequence is already running. "
                 "Wait for it to finish or cancel it before loading another "
                 "sequence or calculating a temperature."
             )
+        counts = getattr(self, "_frame_counts", None)
+        if not counts:
+            return "Next: Load Sequence, then Generate Cinema."
+        real_count, imag_count, _b0_count = counts
+        missing = []
+        if real_count <= 0:
+            missing.append("real")
+        if imag_count <= 0:
+            missing.append("imag")
+        if missing:
+            named = " and ".join(missing)
+            return (
+                f"Sequence loaded, but {named} frames are missing. "
+                "Generate Cinema needs both real and imaginary frames."
+            )
+        if real_count < 2 or imag_count < 2:
+            return (
+                "Sequence loaded. Next: Load Sequence with at least "
+                "2 real and 2 imaginary frames, then Generate Cinema."
+            )
+        return (
+            "Next: Generate Cinema. CEM43 is shown only if Apply Motion "
+            "Correction is checked; otherwise that window explains why "
+            "and does not show a dose. Then draw an ROI and Generate "
+            "Thermostat for the temperature curve."
+        )
+
+    def _render_sequence_next(self):
+        label = getattr(self, "sequence_next_label", None)
+        if label is None:
             return
-        if self._cinema_hint_held:
-            label.setText(self._cinema_hint_text)
-            self._cinema_hint_held = False
+        label.setText(self._sequence_next_text())
 
     def initUI(self):
         self.setWindowTitle('MR Thermometry GUI')
@@ -604,6 +637,11 @@ class ThermometryView(QMainWindow):
         self._choose_sequence_import("sequence")
 
     def on_load_b0_map(self):
+        if Action.LOAD_B0 not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, Action.LOAD_B0)
+            if reason:
+                self.show_error(reason)
+            return
         file, _ = QFileDialog.getOpenFileName(
             self,
             "Select B0 Map DICOM",
@@ -625,6 +663,11 @@ class ThermometryView(QMainWindow):
             self.show_error("Please enter a valid number for temperature.")
             
     def on_reset(self):
+        if Action.RESET not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, Action.RESET)
+            if reason:
+                self.show_error(reason)
+            return
         self.reset_signal.emit()
         self.reset_ui()
 
@@ -802,27 +845,8 @@ class ThermometryView(QMainWindow):
         if missing:
             text += " (missing: " + ", ".join(missing) + ")"
         self.frame_count_label.setText(f"Sequence: {text}")
-        next_label = getattr(self, "sequence_next_label", None)
-        if next_label is None:
-            return
-        if missing:
-            named = " and ".join(missing)
-            next_label.setText(
-                f"Sequence loaded, but {named} frames are missing. "
-                "Generate Cinema needs both real and imaginary frames."
-            )
-        elif real_count < 2 or imag_count < 2:
-            next_label.setText(
-                "Sequence loaded. Next: Load Sequence with at least "
-                "2 real and 2 imaginary frames, then Generate Cinema."
-            )
-        else:
-            next_label.setText(
-                "Next: Generate Cinema. CEM43 is shown only if Apply Motion "
-                "Correction is checked; otherwise that window explains why "
-                "and does not show a dose. Then draw an ROI and Generate "
-                "Thermostat for the temperature curve."
-            )
+        self._frame_counts = (real_count, imag_count, b0_count)
+        self._render_sequence_next()
         
     def update_status(self, message, timeout_ms=5000):
         """Update the status bar with a message.
@@ -945,7 +969,10 @@ class ThermometryView(QMainWindow):
         self._gated_actions = {
             Action.LOAD_BASELINE: [load_baseline_action, batch_baseline_action],
             Action.LOAD_SEQUENCE: [load_sequence_action, load_folders_action],
+            Action.LOAD_B0: [load_b0_action],
             Action.CINEMA: [cinema_action],
+            Action.THERMOSTAT: [thermostat_action],
+            Action.RESET: [reset_action],
         }
 
     def reset_ui(self):
@@ -1025,11 +1052,13 @@ class ThermometryView(QMainWindow):
 
     def _choose_sequence_import(self, role):
         """Pick files or folders for the baseline or the sequence."""
-        if self.sequence_busy:
-            self.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before loading another sequence."
-            )
+        action = (
+            Action.LOAD_BASELINE if role == "baseline" else Action.LOAD_SEQUENCE
+        )
+        if action not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, action)
+            if reason:
+                self.show_error(reason)
             return
         title = (
             "Select baseline sequence"

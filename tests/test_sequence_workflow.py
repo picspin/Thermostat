@@ -766,3 +766,145 @@ def test_calc_stays_disabled_if_cinema_ends_while_motion_is_still_running(monkey
         assert view.app_state.phase is Phase.READY
     finally:
         _release_motion(thermo, registrar)
+
+
+def _phase_thermo(phase, **flags):
+    view = _GateView()
+    view.app_state = AppState(phase=phase, **flags)
+    thermo = ThermometryController.__new__(ThermometryController)
+    thermo.view = view
+    thermo.model = _TempModel()
+    thermo.registrar = None
+    thermo.registration_config = None
+    return view, thermo
+
+
+def test_cinema_does_not_start_while_calculating(monkeypatch):
+    _install_widget_fakes(monkeypatch)
+    view, _thermo = _phase_thermo(Phase.CALCULATING, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+    cinema.generate_cinema()
+    assert view.app_state.phase is Phase.CALCULATING
+    assert view.sequence_busy is False
+    assert cinema._cinema_job.started is False
+    assert any("already running" in item for item in view.errors)
+
+
+def test_sync_calculate_is_refused_while_motion_is_running():
+    view, thermo = _phase_thermo(
+        Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+    called = []
+    thermo.calculate_temperature = lambda *_args, **_kwargs: called.append(True)
+    thermo.begin_calculate_temperature(37.0, False, False, False)
+    assert called == []
+    assert view.app_state.phase is Phase.MOTION_RUNNING
+    assert any("already running" in item for item in view.errors)
+
+
+def test_sequence_load_is_refused_while_motion_is_running():
+    view, thermo = _phase_thermo(
+        Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+    thermo.batch_load_dicom(["/does/not/need/to/exist"])
+    assert view.app_state.phase is Phase.MOTION_RUNNING
+    assert view.app_state.images_ready is True
+    assert any("already running" in item for item in view.errors)
+
+
+def test_b0_load_is_refused_during_cinema():
+    view, thermo = _phase_thermo(Phase.CINEMA_RUNNING, images_ready=True)
+
+    def _refuse(_path):
+        raise AssertionError("B0 was loaded during Cinema")
+
+    thermo.model.load_b0_map = _refuse
+    thermo.load_b0_map("/tmp/b0.dcm")
+    assert any("B0" in item for item in view.errors)
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
+
+
+def test_reset_during_cinema_keeps_the_phase_and_the_model():
+    view, thermo = _phase_thermo(
+        Phase.CINEMA_RUNNING, images_ready=True, temperature_ready=True
+    )
+    thermo.model.real1 = "keep"
+    thermo.reset_data()
+    assert thermo.model.real1 == "keep"
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
+    assert view.app_state.temperature_ready is True
+    assert any("resetting" in item for item in view.errors)
+
+
+def test_reset_from_ready_clears_the_phase():
+    view, thermo = _phase_thermo(
+        Phase.READY, temperature_ready=True, images_ready=True
+    )
+    thermo.model.real1 = "drop"
+
+    def _clear():
+        thermo.model.real1 = None
+
+    thermo.model.clear_data = _clear
+    view.reset_ui = lambda: None
+    thermo.reset_data()
+    assert thermo.model.real1 is None
+    assert view.app_state.phase is Phase.EMPTY
+    assert view.app_state.temperature_ready is False
+    assert view.app_state.images_ready is False
+
+
+def test_display_error_does_not_stick_motion(monkeypatch):
+    view, thermo = _phase_thermo(
+        Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+
+    def _boom(_temperature_map):
+        raise RuntimeError("display failed")
+
+    view.update_temperature_display = _boom
+    thermo._motion_cancelled = False
+    thermo._motion_generation = 3
+    thermo._motion_dialog = None
+    thermo._wait_cursor = False
+    try:
+        thermo._finish_background_registration(
+            None,
+            "registration blew up",
+            37.0,
+            False,
+            False,
+            thermo._image_snapshot(),
+            3,
+        )
+    except RuntimeError as exc:
+        assert "display failed" in str(exc)
+    else:
+        raise AssertionError("display error was swallowed")
+    assert view.app_state.phase is not Phase.MOTION_RUNNING
+    assert view.calc_button.enabled is True
+
+
+def test_motion_dialog_failure_rolls_the_phase_back(monkeypatch):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _BoomDialog:
+        def __init__(self, *_args, **_kwargs):
+            raise RuntimeError("no dialog")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _BoomDialog)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    assert view.app_state.phase is not Phase.MOTION_RUNNING
+    assert view.calc_button.enabled is True
+    assert any("no dialog" in item for item in view.errors)
+    assert not thermo.registrar.started.is_set()

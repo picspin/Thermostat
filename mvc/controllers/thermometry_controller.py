@@ -1,8 +1,9 @@
 import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QProgressDialog, QWidget
+from mvc.controllers.app_phase import commit, current_state, refuse
 from mvc.controllers.background_work import BackgroundCall
-from mvc.models.app_state import Event, commit, view_sequence_busy
+from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.sequence_import import import_sequences
 from mvc.models.registration import (
     SimpleITKRegistrar,
@@ -115,7 +116,14 @@ class ThermometryController:
         return success
         
     def load_b0_map(self, file_path):
-        """Handle loading the B0 map DICOM file."""
+        """Handle loading the B0 map DICOM file.
+
+        Refused while Cinema, motion correction, or a calculation is running.
+        Cinema reads this map frame by frame; a mid-run load would change the
+        numbers for later frames only.
+        """
+        if refuse(self.view, Action.LOAD_B0):
+            return
         success = self.model.load_b0_map(file_path)
         if success:
             self.view.update_status(f"Loaded B0 map from: {file_path}")
@@ -192,11 +200,18 @@ class ThermometryController:
         registration that the user did not cancel uses the same accept and
         fallback rules as ``calculate_temperature``.
         """
-        if view_sequence_busy(self.view):
-            self.view.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before calculating a temperature."
-            )
+        # Phase is the gate, and it is checked before the missing-data
+        # report.  sequence_busy alone missed a synchronous calculation
+        # started while motion was still running.  The job check below still
+        # matters after cancel: the phase has already left MOTION_RUNNING,
+        # but the worker thread has not exited, and its late callback is
+        # ignored by generation.
+        start = (
+            Event.MOTION_STARTED if apply_motion_correction else Event.CALC_STARTED
+        )
+        if not allows(current_state(self.view), start):
+            if not refuse(self.view, Action.CALCULATE):
+                self.view.show_error("This action is not available right now.")
             return
         missing = (
             self.model.real1 is None
@@ -210,7 +225,9 @@ class ThermometryController:
             )
             return
         if not apply_motion_correction:
-            commit(self.view, Event.CALC_STARTED)
+            started = commit(self.view, Event.CALC_STARTED)
+            if not started.applied:
+                return
             ok = False
             try:
                 ok = bool(self.calculate_temperature(
@@ -253,29 +270,40 @@ class ThermometryController:
 
         self.view.update_status("Applying motion correction...")
         self._set_wait_cursor()
-        commit(self.view, Event.MOTION_STARTED)
-        self._show_motion_dialog()
-        self._motion_job.start(
-            work,
-            lambda result: self._finish_background_registration(
-                result,
-                None,
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                snapshot,
-                generation,
-            ),
-            lambda message: self._finish_background_registration(
-                None,
-                message,
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                snapshot,
-                generation,
-            ),
-        )
+        started = commit(self.view, Event.MOTION_STARTED)
+        if not started.applied:
+            self._restore_cursor()
+            return
+        try:
+            self._show_motion_dialog()
+            self._motion_job.start(
+                work,
+                lambda result: self._finish_background_registration(
+                    result,
+                    None,
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    snapshot,
+                    generation,
+                ),
+                lambda message: self._finish_background_registration(
+                    None,
+                    message,
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    snapshot,
+                    generation,
+                ),
+            )
+        except Exception as exc:
+            # The phase was already MOTION_RUNNING.  Roll it back or Calculate
+            # stays disabled after a dialog or thread that never started.
+            self._close_motion_dialog()
+            self._restore_cursor()
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+            self.view.show_error(f"Error starting motion correction: {exc}")
 
     def _registration_config_for_run(self):
         """Config for this correction.  The stored preset is not mutated.
@@ -369,32 +397,36 @@ class ThermometryController:
             return
         self._close_motion_dialog()
         self._restore_cursor()
-        if self._motion_cancelled:
-            self.view.update_status("Motion correction cancelled")
-            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
-            return
-        if snapshot != self._image_snapshot():
-            self.view.show_error(
-                "Images changed during motion correction. The correction was discarded."
-            )
-            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
-            return
-        if error_message is not None:
-            self.model.registration_result = None
-            self.view.show_error(f"Error in motion correction: {error_message}")
-            self.view.show_error("Motion correction failed. Proceeding without it.")
-            use_registration = False
-        else:
-            use_registration = self._accept_registration(result)
-            if not use_registration:
+        # Settle even when accept or the temperature display raises.  The old
+        # button write happened before that display; leaving it until after
+        # stuck Calculate in MOTION_RUNNING for the rest of the session.
+        produced = False
+        try:
+            if self._motion_cancelled:
+                self.view.update_status("Motion correction cancelled")
+                return
+            if snapshot != self._image_snapshot():
+                self.view.show_error(
+                    "Images changed during motion correction. The correction was discarded."
+                )
+                return
+            if error_message is not None:
+                self.model.registration_result = None
+                self.view.show_error(f"Error in motion correction: {error_message}")
                 self.view.show_error("Motion correction failed. Proceeding without it.")
-        produced = bool(self._show_temperature_result(
-            original_temperature,
-            apply_gaussian,
-            apply_b0_correction,
-            use_registration,
-        ))
-        commit(self.view, Event.MOTION_SETTLED, produced_temperature=produced)
+                use_registration = False
+            else:
+                use_registration = self._accept_registration(result)
+                if not use_registration:
+                    self.view.show_error("Motion correction failed. Proceeding without it.")
+            produced = bool(self._show_temperature_result(
+                original_temperature,
+                apply_gaussian,
+                apply_b0_correction,
+                use_registration,
+            ))
+        finally:
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=produced)
 
     def _accept_registration(self, result):
         if result.status == "failed":
@@ -460,9 +492,15 @@ class ThermometryController:
         self._motion_dialog = dialog
 
     def _cancel_motion_correction(self):
+        """Drop the in-flight warp and leave the motion phase.
+
+        The worker thread may still be inside SimpleITK.  The phase returns
+        to an idle one immediately so Calculate is enabled, but a second
+        motion start is still refused while ``_motion_job.running()`` is
+        true.  Bumping the generation makes that late callback a no-op: it
+        does not settle again and does not change the phase.
+        """
         self._motion_cancelled = True
-        # The worker may still be inside SimpleITK.  Bump the generation so
-        # its late callback cannot apply the warp after the dialog is gone.
         self._motion_generation = getattr(self, "_motion_generation", 0) + 1
         self._close_motion_dialog()
         self._restore_cursor()
@@ -491,9 +529,21 @@ class ThermometryController:
         self._wait_cursor = False
 
     def reset_data(self):
-        """Handle reset request."""
+        """Clear the study.  Refused while a job still owns the phase.
+
+        Reset is a transition to EMPTY.  Doing the clear without that
+        transition left READY/Cinema flags pointing at data the model no
+        longer holds.
+        """
+        started = commit(self.view, Event.RESET)
+        if not started.applied:
+            reason = block_reason(current_state(self.view), Action.RESET)
+            if reason:
+                self.view.show_error(reason)
+            return
         self.model.clear_data()
-        self.view.reset_ui()
+        if hasattr(self.view, "reset_ui"):
+            self.view.reset_ui()
         self.view.update_status("All data reset")
         
     def save_temperature_map(self, file_path):
@@ -651,11 +701,13 @@ class ThermometryController:
         and the next volume as the comparison.  Cinema keeps every sequence
         frame, time-sorted, and its first frame is the reference.
         """
-        if view_sequence_busy(self.view):
-            self.view.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before loading another sequence."
-            )
+        if role == "baseline":
+            load_action = Action.LOAD_BASELINE
+        elif role == "sequence":
+            load_action = Action.LOAD_SEQUENCE
+        else:
+            load_action = None
+        if load_action is not None and refuse(self.view, load_action):
             return
         if not folder_paths:
             return
