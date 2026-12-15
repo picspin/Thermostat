@@ -8,8 +8,9 @@ from PyQt5.QtWidgets import (
     QFileDialog, QProgressBar, QMessageBox, QWidget,
 )
 from PyQt5.QtCore import Qt, QTimer
+from mvc.controllers.app_phase import commit, current_state, refuse
 from mvc.controllers.background_work import BackgroundCall
-from mvc.models.app_state import Event, commit, view_sequence_busy
+from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.registration import (
     RegistrationConfig,
     body_part_from_view,
@@ -101,19 +102,27 @@ class AdvancedFeaturesController:
             apply_b0_correction = self.view.b0_correction_checkbox.isChecked()
             apply_motion_correction = self.view.motion_correction_checkbox.isChecked()
             
+            phase = current_state(self.view)
             if (
                 (self._cinema_job is not None and self._cinema_job.running())
-                or view_sequence_busy(self.view)
+                or not allows(phase, Event.CINEMA_STARTED)
             ):
-                self.view.show_error("A temperature sequence is already running")
+                self.view.show_error(
+                    block_reason(phase, Action.CINEMA)
+                    or "A temperature sequence is already running"
+                )
                 return
 
             # The progress dialog is non-modal, so the old WindowModal lock
             # no longer blocks the main window.  The phase, not a button
             # snapshot, refuses a second sequence load or a two-frame
             # calculation until this worker finishes.  Cancel still only
-            # drops frames that have not been stored.
-            commit(self.view, Event.CINEMA_STARTED)
+            # drops frames that have not been stored.  Do not start the
+            # worker unless the phase actually entered CINEMA_RUNNING.
+            started = commit(self.view, Event.CINEMA_STARTED)
+            if not started.applied:
+                self.view.show_error("A temperature sequence is already running")
+                return
 
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
@@ -178,7 +187,10 @@ class AdvancedFeaturesController:
         except Exception as e:
             import traceback
             traceback.print_exc()
-            commit(self.view, Event.CINEMA_FINISHED)
+            # Only leave Cinema if this attempt entered it.  An error before
+            # CINEMA_STARTED must not be treated as a successful finish.
+            if allows(current_state(self.view), Event.CINEMA_FINISHED):
+                commit(self.view, Event.CINEMA_FINISHED)
             self.view.show_error(f"Error generating cinema: {str(e)}")
             self._close_cinema_progress()
 
@@ -584,7 +596,14 @@ class AdvancedFeaturesController:
         return "No valid voxels were accumulated."
     
     def generate_thermostat(self):
-        """Generate time-temperature curve for the selected ROI."""
+        """Generate time-temperature curve for the selected ROI.
+
+        Refused while Cinema is running.  The curve reads the sequence this
+        run is still filling; opening it mid-run would mix a previous
+        sequence with the one in progress.
+        """
+        if refuse(self.view, Action.THERMOSTAT):
+            return
         try:
             # Check if we have temperature sequence data
             if not hasattr(self.view, 'temperature_sequence') or not self.view.temperature_sequence:

@@ -2,12 +2,14 @@
 
 import pytest
 
+from mvc.controllers.app_phase import commit, current_state
 from mvc.models.app_state import (
     LEGAL_TRANSITIONS,
     Action,
     AppState,
     Event,
     Phase,
+    allows,
     block_reason,
     enabled_actions,
     is_sequence_busy,
@@ -119,6 +121,103 @@ def test_sync_calculation_and_reload_move_through_ready_and_loaded():
     assert state.phase is Phase.READY
     state = _run(state, Event.DATA_INCOMPLETE)
     assert state == AppState()
+
+
+def test_incomplete_load_during_motion_clears_images_ready():
+    """A swallowed DATA_INCOMPLETE used to leave images_ready true."""
+    state = _run(AppState(phase=Phase.LOADED, images_ready=True), Event.MOTION_STARTED)
+    state = _run(state, Event.DATA_INCOMPLETE)
+    assert state.phase is Phase.MOTION_RUNNING
+    assert state.motion_pending is True
+    assert state.images_ready is False
+    assert state.temperature_ready is False
+    settled = _run(state, Event.MOTION_SETTLED, produced_temperature=False)
+    assert settled.phase is Phase.EMPTY
+    assert Action.CALCULATE in enabled_actions(settled)
+
+
+def test_failed_attempt_keeps_a_previous_temperature_map():
+    state = AppState(phase=Phase.READY, temperature_ready=True, images_ready=True)
+    state = _run(state, Event.CALC_STARTED)
+    failed = _run(state, Event.CALC_FAILED)
+    assert failed.phase is Phase.READY
+    assert failed.temperature_ready is True
+    state = _run(AppState(phase=Phase.READY, temperature_ready=True, images_ready=True), Event.MOTION_STARTED)
+    cancelled = _run(state, Event.MOTION_SETTLED, produced_temperature=False)
+    assert cancelled.phase is Phase.READY
+    assert cancelled.temperature_ready is True
+
+
+def test_reset_is_idle_only_and_clears_flags():
+    ready = AppState(phase=Phase.READY, temperature_ready=True, images_ready=True)
+    assert _run(ready, Event.RESET) == AppState()
+    cinema = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True, temperature_ready=True)
+    assert _run(cinema, Event.RESET) is cinema
+    assert Action.RESET not in enabled_actions(cinema)
+    assert Action.LOAD_B0 not in enabled_actions(cinema)
+    assert Action.THERMOSTAT not in enabled_actions(cinema)
+    motion = AppState(phase=Phase.MOTION_RUNNING, motion_pending=True, images_ready=True)
+    assert Action.LOAD_SEQUENCE not in enabled_actions(motion)
+    assert Action.LOAD_B0 not in enabled_actions(motion)
+    assert Action.CINEMA in enabled_actions(motion)
+    assert enabled_actions(AppState(phase=Phase.CALCULATING)) == frozenset()
+
+
+def test_illegal_pairs_are_the_complement_of_the_table():
+    for phase in Phase:
+        for event in Event:
+            state = AppState(
+                phase=phase,
+                motion_pending=phase in (Phase.MOTION_RUNNING, Phase.CINEMA_RUNNING),
+                images_ready=True,
+            )
+            moved = transition(state, event)
+            if allows(state, event):
+                assert (phase, event) in LEGAL_TRANSITIONS
+            else:
+                assert moved is state
+                assert (phase, event) not in LEGAL_TRANSITIONS
+
+
+class _TipButton:
+    def __init__(self):
+        self.enabled = True
+        self.tip = "Calculate two frames"
+
+    def isEnabled(self):
+        return self.enabled
+
+    def setEnabled(self, enabled):
+        self.enabled = enabled
+
+    def toolTip(self):
+        return self.tip
+
+    def setToolTip(self, text):
+        self.tip = text
+
+
+def test_reflect_clears_a_block_tooltip_when_the_action_returns():
+    view = type("V", (), {})()
+    view.sequence_busy = False
+    view.calc_button = _TipButton()
+    started = commit(view, Event.CINEMA_STARTED)
+    assert started.applied is True
+    assert "already running" in view.calc_button.tip
+    finished = commit(view, Event.CINEMA_FINISHED)
+    assert finished.applied is True
+    assert view.calc_button.enabled is True
+    assert view.calc_button.tip == "Calculate two frames"
+
+
+def test_refused_commit_does_not_clobber_a_preset_sequence_busy():
+    view = type("V", (), {})()
+    view.sequence_busy = True
+    refused = commit(view, Event.CALC_STARTED)
+    assert refused.applied is False
+    assert refused.state.phase is Phase.CINEMA_RUNNING
+    assert view.sequence_busy is True
+    assert current_state(view).phase is Phase.CINEMA_RUNNING
 
 
 @pytest.mark.parametrize(
