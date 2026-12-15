@@ -566,3 +566,83 @@ def test_sequence_busy_starts_false():
         assert view.sequence_busy is False
     finally:
         view.close()
+
+
+def _cinema_with_disabled_calc(monkeypatch):
+    """Start Cinema while Calculate is already disabled, as motion correction does."""
+    _install_widget_fakes(monkeypatch)
+    view = _StatusView()
+    view.all_real_files = ["r0", "r1"]
+    view.all_imag_files = ["i0", "i1"]
+    view.original_temp_input = _Spin()
+    view.gaussian_filter_checkbox = _Checked(False)
+    view.b0_correction_checkbox = _Checked(False)
+    view.motion_correction_checkbox = _Checked(False)
+    view.load_baseline_button = _Button(enabled=True)
+    view.load_sequence_button = _Button(enabled=True)
+    view.calc_button = _Button(enabled=False)
+
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+    cinema.generate_cinema()
+    return cinema, view
+
+
+def test_cinema_keeps_calc_enabled_after_motion_finishes(monkeypatch):
+    """Motion completion re-enables Calculate; Cinema must not disable it again."""
+    cinema, view = _cinema_with_disabled_calc(monkeypatch)
+
+    assert view.sequence_busy is True
+    assert view.load_baseline_button.enabled is False
+    assert view.load_sequence_button.enabled is False
+    assert view.calc_button.enabled is False
+
+    thermo = ThermometryController.__new__(ThermometryController)
+    thermo.view = view
+    thermo.model = _LoadModel()
+    thermo._motion_generation = 3
+    thermo._motion_cancelled = False
+    # Real finish callback. A stale snapshot returns after the button write
+    # and does not calculate a temperature.
+    thermo._finish_background_registration(
+        None,
+        None,
+        37.0,
+        False,
+        False,
+        ("stale", "snapshot"),
+        3,
+    )
+    assert view.calc_button.enabled is True
+    assert any("Images changed" in message for message in view.errors)
+
+    cinema._cinema_finished(["frame"])
+    assert view.sequence_busy is False
+    assert view.calc_button.enabled is True
+    assert view.load_baseline_button.enabled is True
+    assert view.load_sequence_button.enabled is True
+
+
+def test_cinema_keeps_calc_enabled_after_motion_cancel(monkeypatch):
+    """Motion cancel re-enables Calculate; a failed Cinema must not disable it again."""
+    cinema, view = _cinema_with_disabled_calc(monkeypatch)
+
+    assert view.sequence_busy is True
+    assert view.load_baseline_button.enabled is False
+    assert view.load_sequence_button.enabled is False
+    assert view.calc_button.enabled is False
+
+    thermo = ThermometryController.__new__(ThermometryController)
+    thermo.view = view
+    thermo._cancel_motion_correction()
+    assert view.calc_button.enabled is True
+
+    cinema._cinema_failed("boom")
+    assert view.sequence_busy is False
+    assert view.calc_button.enabled is True
+    assert view.load_baseline_button.enabled is True
+    assert view.load_sequence_button.enabled is True
