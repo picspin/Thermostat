@@ -4,6 +4,8 @@ echo ==============================
 echo.
 
 REM CI only tests 3.11. Refuse older interpreters. Do not reuse an old venv.
+REM Always call venv\Scripts\python.exe. A missing activate.bat must not
+REM install packages into the system Python.
 
 where python >nul 2>&1
 if errorlevel 1 (
@@ -33,6 +35,11 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+if not exist "venv\Scripts\python.exe" (
+    echo The virtual environment has no venv\Scripts\python.exe. Delete the venv folder and run this script again.
+    pause
+    exit /b 1
+)
 goto :venv_ready
 
 :check_venv
@@ -44,10 +51,14 @@ if errorlevel 1 (
 )
 
 :venv_ready
-call venv\Scripts\activate.bat
-
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+echo Installing dependencies with the venv Python...
+venv\Scripts\python.exe -m pip install --upgrade pip
+if errorlevel 1 (
+    echo Failed to upgrade pip. Delete the venv folder and run this script again.
+    pause
+    exit /b 1
+)
+venv\Scripts\python.exe -m pip install -r requirements.txt
 if errorlevel 1 (
     echo Failed to install dependencies.
     pause
@@ -59,6 +70,11 @@ echo ===================================================================
 echo Starting MR Thermometry application...
 echo ===================================================================
 echo.
-python run.py
+venv\Scripts\python.exe run.py
+if errorlevel 1 (
+    echo The application exited with an error.
+    pause
+    exit /b 1
+)
 
 pause
