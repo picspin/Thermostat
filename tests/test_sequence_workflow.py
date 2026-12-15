@@ -603,9 +603,22 @@ def test_cinema_keeps_calc_enabled_after_motion_finishes(monkeypatch):
 
     thermo = ThermometryController.__new__(ThermometryController)
     thermo.view = view
-    # Same write _finish_background_registration makes; do not run registration.
-    thermo._set_calc_button_enabled(True)
+    thermo.model = _LoadModel()
+    thermo._motion_generation = 3
+    thermo._motion_cancelled = False
+    # Real finish callback. A stale snapshot returns after the button write
+    # and does not calculate a temperature.
+    thermo._finish_background_registration(
+        None,
+        None,
+        37.0,
+        False,
+        False,
+        ("stale", "snapshot"),
+        3,
+    )
     assert view.calc_button.enabled is True
+    assert any("Images changed" in message for message in view.errors)
 
     cinema._cinema_finished(["frame"])
     assert view.sequence_busy is False
