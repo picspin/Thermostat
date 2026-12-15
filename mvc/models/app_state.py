@@ -18,6 +18,15 @@ discarded registration) does not clear it.  Replacing the images does.
 An illegal ``(phase, event)`` pair returns the same state object.  Callers
 that are about to do work must check ``allows`` (or ``commit(...).applied``)
 and skip the side effect.  A silent no-op is not permission to continue.
+
+The phase gates the GUI slots: Generate Cinema, the Calculate button
+(``begin_calculate_temperature``), Load Baseline / Sequence / B0, Reset,
+and Thermostat.  Direct methods such as ``calculate_temperature``,
+``apply_motion_correction``, and ``load_real1`` do not consult it; tests
+and other callers use those on purpose.  Save Temperature Map / Data and
+Save ROI are reads of whatever the model currently holds, so they are not
+gated either.  ``RESET`` clears the two-frame images only.  The loaded
+sequence paths stay, and Cinema can still play them.
 """
 
 from dataclasses import dataclass, replace

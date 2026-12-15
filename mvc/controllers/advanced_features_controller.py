@@ -73,6 +73,10 @@ class AdvancedFeaturesController:
     
     def generate_cinema(self):
         """Generate a temperature map movie from sequence data."""
+        # Only this call's successful CINEMA_STARTED may be finished here.
+        # allows(CINEMA_FINISHED) is also true for a Cinema that was already
+        # running, and an error before this call enters must not end that one.
+        entered = False
         try:
             # Check if we have sequence files from Load Sequence.
             real_files = getattr(self.view, "all_real_files", None) or []
@@ -123,6 +127,7 @@ class AdvancedFeaturesController:
             if not started.applied:
                 self.view.show_error("A temperature sequence is already running")
                 return
+            entered = True
 
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
@@ -187,12 +192,12 @@ class AdvancedFeaturesController:
         except Exception as e:
             import traceback
             traceback.print_exc()
-            # Only leave Cinema if this attempt entered it.  An error before
-            # CINEMA_STARTED must not be treated as a successful finish.
-            if allows(current_state(self.view), Event.CINEMA_FINISHED):
+            # An error before this call entered Cinema must not finish a
+            # sequence that was already running.
+            if entered:
                 commit(self.view, Event.CINEMA_FINISHED)
+                self._close_cinema_progress()
             self.view.show_error(f"Error generating cinema: {str(e)}")
-            self._close_cinema_progress()
 
     def _registration_config_for_run(self):
         """Config for this sequence.

@@ -298,11 +298,13 @@ class ThermometryController:
                 ),
             )
         except Exception as exc:
-            # The phase was already MOTION_RUNNING.  Roll it back or Calculate
-            # stays disabled after a dialog or thread that never started.
-            self._close_motion_dialog()
-            self._restore_cursor()
-            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+            # The phase was already MOTION_RUNNING.  Roll it back even if
+            # closing the dialog raises, or Calculate stays disabled.
+            try:
+                self._close_motion_dialog()
+                self._restore_cursor()
+            finally:
+                commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             self.view.show_error(f"Error starting motion correction: {exc}")
 
     def _registration_config_for_run(self):
@@ -323,6 +325,8 @@ class ThermometryController:
 
         This path stays synchronous.  Direct callers and tests use it, and the
         registration parameters are the same ones the background path uses.
+        It does not consult the phase.  The GUI gate is
+        ``begin_calculate_temperature``.
         """
         # Check if we have all required data
         if self.model.real1 is None or self.model.imag1 is None or self.model.real2 is None or self.model.imag2 is None:
@@ -395,13 +399,14 @@ class ThermometryController:
         """
         if generation != getattr(self, "_motion_generation", None):
             return
-        self._close_motion_dialog()
-        self._restore_cursor()
-        # Settle even when accept or the temperature display raises.  The old
-        # button write happened before that display; leaving it until after
-        # stuck Calculate in MOTION_RUNNING for the rest of the session.
+        # Settle even when closing the dialog, accepting the warp, or
+        # drawing the map raises.  The old button write happened before
+        # that display; leaving it until after stuck Calculate in
+        # MOTION_RUNNING for the rest of the session.
         produced = False
         try:
+            self._close_motion_dialog()
+            self._restore_cursor()
             if self._motion_cancelled:
                 self.view.update_status("Motion correction cancelled")
                 return
@@ -502,9 +507,11 @@ class ThermometryController:
         """
         self._motion_cancelled = True
         self._motion_generation = getattr(self, "_motion_generation", 0) + 1
-        self._close_motion_dialog()
-        self._restore_cursor()
-        commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+        try:
+            self._close_motion_dialog()
+            self._restore_cursor()
+        finally:
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
         if hasattr(self.view, "update_status"):
             self.view.update_status("Cancelling motion correction...")
 
@@ -529,19 +536,24 @@ class ThermometryController:
         self._wait_cursor = False
 
     def reset_data(self):
-        """Clear the study.  Refused while a job still owns the phase.
+        """Clear the two-frame study.  Refused while a job still owns the phase.
 
-        Reset is a transition to EMPTY.  Doing the clear without that
-        transition left READY/Cinema flags pointing at data the model no
-        longer holds.
+        Reset is a transition to EMPTY, and only after ``clear_data``
+        returns.  A failed clear leaves the phase where it was.
+
+        This does not drop the loaded sequence paths, ``temperature_sequence``,
+        or the frame-count hint.  Generate Cinema can still play that series.
+        Save and ROI actions are not phase-gated; they read the model as it is.
         """
-        started = commit(self.view, Event.RESET)
-        if not started.applied:
+        if not allows(current_state(self.view), Event.RESET):
             reason = block_reason(current_state(self.view), Action.RESET)
             if reason:
                 self.view.show_error(reason)
             return
         self.model.clear_data()
+        started = commit(self.view, Event.RESET)
+        if not started.applied:
+            return
         if hasattr(self.view, "reset_ui"):
             self.view.reset_ui()
         self.view.update_status("All data reset")
