@@ -857,6 +857,9 @@ def test_reset_from_ready_clears_the_phase():
     assert view.app_state.phase is Phase.EMPTY
     assert view.app_state.temperature_ready is False
     assert view.app_state.images_ready is False
+    # Reset clears the two-frame buffers only.  The loaded sequence stays.
+    assert view.all_real_files == ["r0", "r1"]
+    assert view.all_imag_files == ["i0", "i1"]
 
 
 def test_display_error_does_not_stick_motion(monkeypatch):
@@ -908,3 +911,114 @@ def test_motion_dialog_failure_rolls_the_phase_back(monkeypatch):
     assert view.calc_button.enabled is True
     assert any("no dialog" in item for item in view.errors)
     assert not thermo.registrar.started.is_set()
+
+
+def test_a_second_cinema_error_does_not_finish_the_one_already_running():
+    """An exception before this call enters must not end the running Cinema."""
+    view, _thermo = _phase_thermo(
+        Phase.CINEMA_RUNNING, images_ready=True, temperature_ready=True
+    )
+    view.calc_button.enabled = False
+
+    def _boom(message):
+        view.errors.append(message)
+        raise RuntimeError("show_error failed")
+
+    view.show_error = _boom
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+    try:
+        cinema.generate_cinema()
+    except RuntimeError as exc:
+        assert "show_error failed" in str(exc)
+    else:
+        raise AssertionError("the refusal error was swallowed")
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
+    assert view.app_state.temperature_ready is True
+    assert view.calc_button.enabled is False
+    assert cinema._cinema_job.started is False
+
+
+def test_thermostat_is_refused_while_cinema_is_running():
+    view, _thermo = _phase_thermo(Phase.CINEMA_RUNNING, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.generate_thermostat()
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
+    assert any("already running" in item for item in view.errors)
+    assert any("thermostat" in item for item in view.errors)
+
+
+def test_motion_start_failure_rolls_the_phase_back(monkeypatch):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _BadStart:
+        def running(self):
+            return False
+
+        def start(self, *_args):
+            raise RuntimeError("start failed")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _FakeProgress)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    thermo._motion_job = _BadStart()
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    assert view.app_state.phase is not Phase.MOTION_RUNNING
+    assert view.calc_button.enabled is True
+    assert any("start failed" in item for item in view.errors)
+    assert not thermo.registrar.started.is_set()
+
+
+def test_closing_the_motion_dialog_still_settles_the_phase():
+    view, thermo = _phase_thermo(
+        Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+
+    class _BadClose:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    thermo._motion_dialog = _BadClose()
+    thermo._motion_cancelled = False
+    thermo._motion_generation = 4
+    thermo._wait_cursor = False
+    try:
+        thermo._finish_background_registration(
+            None,
+            "registration blew up",
+            37.0,
+            False,
+            False,
+            thermo._image_snapshot(),
+            4,
+        )
+    except RuntimeError as exc:
+        assert "close failed" in str(exc)
+    else:
+        raise AssertionError("close error was swallowed")
+    assert view.app_state.phase is not Phase.MOTION_RUNNING
+    assert view.calc_button.enabled is True
+
+
+def test_on_reset_does_not_reset_the_widgets_itself():
+    """The controller owns the single reset_ui, so the status line survives."""
+    _app()
+    view = ThermometryView()
+    try:
+        calls = []
+        view.reset_ui = lambda: calls.append("ui")
+        view.on_reset()
+        assert calls == []
+    finally:
+        view.close()

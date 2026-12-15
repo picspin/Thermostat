@@ -668,8 +668,10 @@ class ThermometryView(QMainWindow):
             if reason:
                 self.show_error(reason)
             return
+        # The controller clears the model, resets the widgets once, and sets
+        # the status line.  A second reset_ui here replaced "All data reset"
+        # with "Ready" and cleared the canvas twice.
         self.reset_signal.emit()
-        self.reset_ui()
 
     def _on_registration_site_changed(self, text):
         """Enable the coarse liver checkbox only for the abdomen site.
