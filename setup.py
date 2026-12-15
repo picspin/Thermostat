@@ -18,14 +18,20 @@ setup(
         "pillow>=8.2.0",
         "pandas>=1.3.0",
     ],
+    # tests.yml and windows-build.yml run CPython 3.11 only.
+    # 3.12 and newer are accepted by this floor but are not verified.
+    # The classifier lists the tested version, not every newer release.
     python_requires=">=3.11",
+    # console_scripts does not ship icon.png. A pip install looks for
+    # ../../icon.png next to mvc/views and prints "Icon not found".
+    # Use `python run.py` from the repo, or the PyInstaller bundle.
+    # This stays console_scripts; the Windows release is not this entry.
     entry_points={
         "console_scripts": [
             "mr_thermometry=mvc.main:main",
         ],
     },
     classifiers=[
-        "Development Status :: 5 - Production/Stable",
         "Intended Audience :: Healthcare Industry",
         "Intended Audience :: Science/Research",
         "Programming Language :: Python :: 3",
