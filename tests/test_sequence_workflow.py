@@ -14,7 +14,8 @@ from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from mvc.controllers.advanced_features_controller import AdvancedFeaturesController
 from mvc.controllers.thermometry_controller import ThermometryController
-from mvc.models.app_state import AppState, Phase
+from mvc.models.app_state import AppState, Event, Phase
+from mvc.controllers.app_phase import commit
 from mvc.views.thermometry_view import ThermometryView
 
 
@@ -1011,14 +1012,108 @@ def test_closing_the_motion_dialog_still_settles_the_phase():
     assert view.calc_button.enabled is True
 
 
-def test_on_reset_does_not_reset_the_widgets_itself():
-    """The controller owns the single reset_ui, so the status line survives."""
+def test_on_reset_emits_and_does_not_reset_the_widgets_itself():
+    """The controller owns the single reset_ui.  The view only emits."""
     _app()
     view = ThermometryView()
     try:
         calls = []
         view.reset_ui = lambda: calls.append("ui")
+        view.reset_signal.connect(lambda: calls.append("signal"))
         view.on_reset()
-        assert calls == []
+        assert calls == ["signal"]
     finally:
         view.close()
+
+
+def test_reset_data_resets_the_widgets_once():
+    view, thermo = _phase_thermo(
+        Phase.READY, temperature_ready=True, images_ready=True
+    )
+    calls = []
+    view.reset_ui = lambda: calls.append("ui")
+    thermo.model.clear_data = lambda: None
+    thermo.reset_data()
+    assert calls == ["ui"]
+    assert any("All data reset" in item for item in view.statuses)
+    assert view.app_state.phase is Phase.EMPTY
+
+
+def test_reset_reports_when_the_phase_changes_after_the_clear():
+    view, thermo = _phase_thermo(
+        Phase.READY, temperature_ready=True, images_ready=True
+    )
+
+    def _clear():
+        thermo.model.real1 = None
+        view.app_state = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True)
+
+    thermo.model.clear_data = _clear
+    view.reset_ui = lambda: (_ for _ in ()).throw(AssertionError("reset ui"))
+    thermo.reset_data()
+    assert thermo.model.real1 is None
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
+    assert any("phase had already changed" in item for item in view.errors)
+
+
+def test_cinema_menu_actions_follow_the_phase():
+    _app()
+    view = ThermometryView()
+    try:
+        gated = [
+            widget
+            for widgets in view._gated_actions.values()
+            for widget in widgets
+        ]
+        assert gated
+        assert all(widget.isEnabled() for widget in gated)
+        commit(view, Event.CINEMA_STARTED)
+        assert all(not widget.isEnabled() for widget in gated)
+        assert all("already running" in widget.toolTip() for widget in gated)
+        commit(view, Event.CINEMA_FINISHED)
+        assert all(widget.isEnabled() for widget in gated)
+    finally:
+        view.close()
+
+
+def test_cinema_refresh_failure_does_not_leave_cinema_running():
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+
+    def _apply(state):
+        if state.phase is Phase.CINEMA_RUNNING:
+            raise RuntimeError("refresh failed")
+
+    view.apply_app_state = _apply
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+    cinema.generate_cinema()
+    assert view.app_state.phase is Phase.LOADED
+    assert view.calc_button.enabled is True
+    assert cinema._cinema_job.started is False
+    assert any("refresh failed" in item for item in view.errors)
+
+
+def test_cancel_still_reports_when_the_dialog_close_fails():
+    view, thermo = _phase_thermo(
+        Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+
+    class _BadClose:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    thermo._motion_dialog = _BadClose()
+    thermo._motion_generation = 1
+    thermo._wait_cursor = False
+    thermo._cancel_motion_correction()
+    assert view.app_state.phase is not Phase.MOTION_RUNNING
+    assert view.calc_button.enabled is True
+    assert any("Cancelling motion correction" in item for item in view.statuses)

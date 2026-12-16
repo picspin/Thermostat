@@ -123,11 +123,16 @@ class AdvancedFeaturesController:
             # calculation until this worker finishes.  Cancel still only
             # drops frames that have not been stored.  Do not start the
             # worker unless the phase actually entered CINEMA_RUNNING.
+            # Set this before commit.  reflect can raise after app_state is
+            # already CINEMA_RUNNING; the except below must still finish that
+            # attempt.  Nothing between the allows() check above and commit
+            # re-enters this method.
+            entered = True
             started = commit(self.view, Event.CINEMA_STARTED)
             if not started.applied:
+                entered = False
                 self.view.show_error("A temperature sequence is already running")
                 return
-            entered = True
 
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
@@ -196,7 +201,10 @@ class AdvancedFeaturesController:
             # sequence that was already running.
             if entered:
                 commit(self.view, Event.CINEMA_FINISHED)
-                self._close_cinema_progress()
+                try:
+                    self._close_cinema_progress()
+                except Exception:
+                    traceback.print_exc()
             self.view.show_error(f"Error generating cinema: {str(e)}")
 
     def _registration_config_for_run(self):
