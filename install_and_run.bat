@@ -5,7 +5,9 @@ echo.
 
 REM CI only tests 3.11. Refuse older interpreters. Do not reuse an old venv.
 REM Always call venv\Scripts\python.exe. A missing activate.bat must not
-REM install packages into the system Python.
+REM install packages into the system Python. Also require a separate
+REM prefix: a leftover interpreter with sys.prefix == sys.base_prefix
+REM would install into the system Python.
 
 where python >nul 2>&1
 if errorlevel 1 (
@@ -51,10 +53,17 @@ if errorlevel 1 (
 )
 
 :venv_ready
+venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)"
+if errorlevel 1 (
+    echo The venv Python has no separate prefix, so packages would install into the system Python. Delete the venv folder and run this script again.
+    pause
+    exit /b 1
+)
+
 echo Installing dependencies with the venv Python...
 venv\Scripts\python.exe -m pip install --upgrade pip
 if errorlevel 1 (
-    echo Failed to upgrade pip. Delete the venv folder and run this script again.
+    echo Failed to upgrade pip. Check the network and the pip index first. If it still fails, delete the venv folder and run this script again.
     pause
     exit /b 1
 )

@@ -4,10 +4,15 @@ echo "MR热测量系统 - 安装和运行脚本"
 echo "=============================="
 
 # CI 只验证了 3.11。这里拒绝更低版本，更高版本不假装已经测过。
-# 始终调用 venv/bin/python，不 source activate：activate 缺失时
-# 不能把依赖装进系统 Python。
+# 始终调用 venv/bin/python，不 source activate。只剩解释器、
+# 却没有独立前缀时，pip 会装进系统 Python，所以还要检查
+# sys.prefix != sys.base_prefix。
 python_is_311_or_newer() {
     "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
+}
+
+venv_python_is_isolated() {
+    "$1" -c 'import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)'
 }
 
 if ! command -v python3 &> /dev/null; then
@@ -44,10 +49,15 @@ else
     fi
 fi
 
+if ! venv_python_is_isolated "$venv_python"; then
+    echo "错误: venv 里的 Python 没有独立前缀（sys.prefix 与 sys.base_prefix 相同）。依赖会装进系统 Python。请删除 venv 后重新运行本脚本。"
+    exit 1
+fi
+
 echo "用 venv 里的 Python 安装依赖..."
 "$venv_python" -m pip install --upgrade pip
 if [ $? -ne 0 ]; then
-    echo "错误: 升级 pip 失败。请删除 venv 后重新运行本脚本。"
+    echo "错误: 升级 pip 失败。请先检查网络和 pip 索引；排除之后若仍然失败，再删除 venv 后重新运行本脚本。"
     exit 1
 fi
 "$venv_python" -m pip install -r requirements.txt
