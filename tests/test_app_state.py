@@ -209,6 +209,32 @@ def test_reflect_clears_a_block_tooltip_when_the_action_returns():
     assert view.calc_button.enabled is True
     assert view.calc_button.tip == "Calculate two frames"
 
+    view.calc_button.tip = "Changed after the first reflect"
+    again = commit(view, Event.CINEMA_STARTED)
+    assert again.applied is True
+    assert "already running" in view.calc_button.tip
+    restored = commit(view, Event.CINEMA_FINISHED)
+    assert restored.applied is True
+    assert view.calc_button.tip == "Changed after the first reflect"
+
+
+def test_commit_restores_the_phase_when_the_refresh_raises():
+    view = type("V", (), {"sequence_busy": False})()
+    view.app_state = AppState()
+
+    def _apply(state):
+        if state.phase is Phase.CINEMA_RUNNING:
+            raise RuntimeError("refresh failed")
+
+    view.apply_app_state = _apply
+    try:
+        commit(view, Event.CINEMA_STARTED)
+    except RuntimeError as exc:
+        assert "refresh failed" in str(exc)
+    else:
+        raise AssertionError("refresh error was swallowed")
+    assert view.app_state.phase is Phase.EMPTY
+
 
 def test_refused_commit_does_not_clobber_a_preset_sequence_busy():
     view = type("V", (), {})()

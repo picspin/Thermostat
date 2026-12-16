@@ -55,6 +55,34 @@ def view_sequence_busy(view):
     return is_sequence_busy(current_state(view))
 
 
+def _phase_block_tip(text):
+    """True for a tooltip this module wrote while an action was blocked."""
+    if not text:
+        return False
+    return "already running" in text or text == "This action is not available right now."
+
+
+def _apply_button_tooltip(button, reason):
+    """Show ``reason`` while blocked, and restore whatever the caller set last.
+
+    The saved base is refreshed whenever the visible tip is not one of ours,
+    so a tooltip changed after the first reflect is not stuck.
+    """
+    current = button.toolTip() if hasattr(button, "toolTip") else ""
+    if reason:
+        if not _phase_block_tip(current):
+            button._phase_base_tooltip = current
+        elif not hasattr(button, "_phase_base_tooltip"):
+            button._phase_base_tooltip = ""
+        button.setToolTip(reason)
+        return
+    if _phase_block_tip(current):
+        button.setToolTip(getattr(button, "_phase_base_tooltip", ""))
+        return
+    button._phase_base_tooltip = current
+    button.setToolTip(current)
+
+
 def reflect(view, state):
     """Store ``state`` and push it to widgets.  The view method wins when present."""
     view.app_state = state
@@ -69,12 +97,7 @@ def reflect(view, state):
                 continue
             button.setEnabled(action in enabled)
             if hasattr(button, "setToolTip"):
-                reason = block_reason(state, action)
-                base = getattr(button, "_phase_base_tooltip", None)
-                if base is None:
-                    base = button.toolTip() if hasattr(button, "toolTip") else ""
-                    button._phase_base_tooltip = base
-                button.setToolTip(reason if reason else base)
+                _apply_button_tooltip(button, block_reason(state, action))
     sequence_busy = getattr(type(view), "sequence_busy", None)
     if not isinstance(sequence_busy, property):
         view.sequence_busy = is_sequence_busy(state)
@@ -86,12 +109,24 @@ def commit(view, event, **kwargs):
 
     Returns ``applied=False`` without writing when the move is not in the
     table.  The caller must not perform the corresponding side effect.
+
+    If the widget refresh raises after the new phase was stored, the
+    previous phase is written back and the exception propagates.  A
+    half-applied Cinema start must not leave the phase running with no
+    worker.
     """
     state = current_state(view)
     if not allows(state, event):
         return CommitResult(state, False)
     new_state = transition(state, event, **kwargs)
-    reflect(view, new_state)
+    try:
+        reflect(view, new_state)
+    except Exception:
+        try:
+            reflect(view, state)
+        except Exception:
+            view.app_state = state
+        raise
     return CommitResult(new_state, True)
 
 

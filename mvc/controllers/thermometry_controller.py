@@ -300,9 +300,13 @@ class ThermometryController:
         except Exception as exc:
             # The phase was already MOTION_RUNNING.  Roll it back even if
             # closing the dialog raises, or Calculate stays disabled.
+            # A close error must not swallow the message about the start.
             try:
                 self._close_motion_dialog()
                 self._restore_cursor()
+            except Exception:
+                import traceback
+                traceback.print_exc()
             finally:
                 commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             self.view.show_error(f"Error starting motion correction: {exc}")
@@ -510,6 +514,9 @@ class ThermometryController:
         try:
             self._close_motion_dialog()
             self._restore_cursor()
+        except Exception:
+            import traceback
+            traceback.print_exc()
         finally:
             commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
         if hasattr(self.view, "update_status"):
@@ -539,7 +546,9 @@ class ThermometryController:
         """Clear the two-frame study.  Refused while a job still owns the phase.
 
         Reset is a transition to EMPTY, and only after ``clear_data``
-        returns.  A failed clear leaves the phase where it was.
+        returns.  A failed clear leaves the phase where it was.  If the
+        phase changes after the clear and before RESET is committed, the
+        two-frame buffers are already empty and that miss is reported.
 
         This does not drop the loaded sequence paths, ``temperature_sequence``,
         or the frame-count hint.  Generate Cinema can still play that series.
@@ -553,6 +562,10 @@ class ThermometryController:
         self.model.clear_data()
         started = commit(self.view, Event.RESET)
         if not started.applied:
+            self.view.show_error(
+                "Reset cleared the two-frame data, but the phase had already "
+                "changed. The window was not reset."
+            )
             return
         if hasattr(self.view, "reset_ui"):
             self.view.reset_ui()
