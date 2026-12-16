@@ -236,6 +236,51 @@ def test_commit_restores_the_phase_when_the_refresh_raises():
     assert view.app_state.phase is Phase.EMPTY
 
 
+def test_finish_keeps_the_new_phase_when_the_refresh_raises():
+    view = type("V", (), {"sequence_busy": False})()
+    view.app_state = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True)
+
+    def _apply(state):
+        if state.phase is not Phase.CINEMA_RUNNING:
+            raise RuntimeError("refresh failed")
+
+    view.apply_app_state = _apply
+    result = commit(view, Event.CINEMA_FINISHED)
+    assert result.applied is True
+    assert view.app_state.phase is Phase.LOADED
+
+
+def test_start_rollback_forces_the_old_phase_when_restore_also_fails():
+    view = type("V", (), {"sequence_busy": False})()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    view.touched = False
+
+    def _apply(state):
+        if state.phase is Phase.CINEMA_RUNNING:
+            view.touched = True
+        raise RuntimeError("refresh failed")
+
+    view.apply_app_state = _apply
+    try:
+        commit(view, Event.CINEMA_STARTED)
+    except RuntimeError as exc:
+        assert "refresh failed" in str(exc)
+    else:
+        raise AssertionError("refresh error was swallowed")
+    assert view.app_state.phase is Phase.LOADED
+    assert view.touched is True
+
+
+def test_a_base_tooltip_that_says_already_running_is_restored():
+    view = type("V", (), {"sequence_busy": False})()
+    view.calc_button = _TipButton()
+    view.calc_button.tip = "The lab notes say a job is already running"
+    commit(view, Event.CINEMA_STARTED)
+    assert view.calc_button.tip != "The lab notes say a job is already running"
+    commit(view, Event.CINEMA_FINISHED)
+    assert view.calc_button.tip == "The lab notes say a job is already running"
+
+
 def test_refused_commit_does_not_clobber_a_preset_sequence_busy():
     view = type("V", (), {})()
     view.sequence_busy = True

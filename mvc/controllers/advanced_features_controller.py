@@ -123,10 +123,11 @@ class AdvancedFeaturesController:
             # calculation until this worker finishes.  Cancel still only
             # drops frames that have not been stored.  Do not start the
             # worker unless the phase actually entered CINEMA_RUNNING.
-            # Set this before commit.  reflect can raise after app_state is
-            # already CINEMA_RUNNING; the except below must still finish that
-            # attempt.  Nothing between the allows() check above and commit
-            # re-enters this method.
+            # Set before commit so a later error in this call still finishes
+            # a Cinema that really started.  If the refresh itself raises,
+            # commit rolls the phase back and this except's CINEMA_FINISHED
+            # is a no-op; the rollback is what clears the stuck phase.
+            # Nothing between the allows() check above and commit re-enters.
             entered = True
             started = commit(self.view, Event.CINEMA_STARTED)
             if not started.applied:
@@ -264,14 +265,25 @@ class AdvancedFeaturesController:
 
     def _cinema_failed(self, message):
         commit(self.view, Event.CINEMA_FINISHED)
-        self._close_cinema_progress()
+        try:
+            self._close_cinema_progress()
+        except Exception:
+            import traceback
+            traceback.print_exc()
         self.view.show_error(f"Error generating cinema: {message}")
 
     def _close_cinema_progress(self):
         dialog = getattr(self, "progress_dialog", None)
-        if dialog is not None:
+        if dialog is None:
+            return
+        try:
             dialog.blockSignals(True)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        try:
             dialog.close()
+        finally:
             self.progress_dialog = None
     
     def update_cinema_progress(self, current, total):

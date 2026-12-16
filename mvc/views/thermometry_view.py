@@ -15,6 +15,7 @@ from matplotlib.patches import Polygon
 import numpy as np
 import os
 from datetime import datetime
+from mvc.controllers.app_phase import apply_button_tooltip
 from mvc.models.app_state import (
     Action,
     AppState,
@@ -152,7 +153,6 @@ class ThermometryView(QMainWindow):
         self.all_real_files = []
         self.all_imag_files = []
         self.app_state = AppState()
-        self._base_tooltips = {}
         self._frame_counts = None
         self._gated_actions = {}
         self.baseline_real_files = []
@@ -196,14 +196,9 @@ class ThermometryView(QMainWindow):
         self._render_sequence_next()
 
     def _apply_gated_widget(self, widget, action, enabled):
-        key = id(widget)
-        if key not in self._base_tooltips:
-            tip = widget.toolTip() if hasattr(widget, "toolTip") else ""
-            self._base_tooltips[key] = tip
         widget.setEnabled(action in enabled)
-        reason = block_reason(self.app_state, action)
         if hasattr(widget, "setToolTip"):
-            widget.setToolTip(reason if reason else self._base_tooltips[key])
+            apply_button_tooltip(widget, block_reason(self.app_state, action))
 
     def _sequence_next_text(self):
         """Hint under the sequence buttons, from the phase and frame counts.

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from mvc.models.app_state import (
     Action,
     AppState,
+    Event,
     Phase,
     allows,
     block_reason,
@@ -55,32 +56,26 @@ def view_sequence_busy(view):
     return is_sequence_busy(current_state(view))
 
 
-def _phase_block_tip(text):
-    """True for a tooltip this module wrote while an action was blocked."""
-    if not text:
-        return False
-    return "already running" in text or text == "This action is not available right now."
+def apply_button_tooltip(button, reason):
+    """Show ``reason`` while blocked, and restore the last caller-owned tip.
 
-
-def _apply_button_tooltip(button, reason):
-    """Show ``reason`` while blocked, and restore whatever the caller set last.
-
-    The saved base is refreshed whenever the visible tip is not one of ours,
-    so a tooltip changed after the first reflect is not stuck.
+    A flag marks tips this helper wrote, so a base tooltip that happens to
+    say "already running" is still saved and restored.  The real window and
+    the test-double path both use this.
     """
     current = button.toolTip() if hasattr(button, "toolTip") else ""
     if reason:
-        if not _phase_block_tip(current):
+        if not getattr(button, "_phase_tip_is_ours", False):
             button._phase_base_tooltip = current
-        elif not hasattr(button, "_phase_base_tooltip"):
-            button._phase_base_tooltip = ""
+        button._phase_tip_is_ours = True
         button.setToolTip(reason)
         return
-    if _phase_block_tip(current):
+    if getattr(button, "_phase_tip_is_ours", False):
         button.setToolTip(getattr(button, "_phase_base_tooltip", ""))
-        return
-    button._phase_base_tooltip = current
-    button.setToolTip(current)
+    else:
+        button._phase_base_tooltip = current
+        button.setToolTip(current)
+    button._phase_tip_is_ours = False
 
 
 def reflect(view, state):
@@ -97,7 +92,7 @@ def reflect(view, state):
                 continue
             button.setEnabled(action in enabled)
             if hasattr(button, "setToolTip"):
-                _apply_button_tooltip(button, block_reason(state, action))
+                apply_button_tooltip(button, block_reason(state, action))
     sequence_busy = getattr(type(view), "sequence_busy", None)
     if not isinstance(sequence_busy, property):
         view.sequence_busy = is_sequence_busy(state)
@@ -110,10 +105,18 @@ def commit(view, event, **kwargs):
     Returns ``applied=False`` without writing when the move is not in the
     table.  The caller must not perform the corresponding side effect.
 
-    If the widget refresh raises after the new phase was stored, the
-    previous phase is written back and the exception propagates.  A
-    half-applied Cinema start must not leave the phase running with no
-    worker.
+    A start (``CINEMA_STARTED``, ``MOTION_STARTED``, ``CALC_STARTED``) whose
+    widget refresh raises is rolled back: no worker is running, so the phase
+    must not stay busy.  The rollback is best-effort.  If restoring the old
+    widgets also raises, ``app_state`` is forced back and widgets already
+    touched by the failed refresh can disagree with it until the next
+    successful reflect.
+
+    A settle or finish (``MOTION_SETTLED``, ``CINEMA_FINISHED``,
+    ``CALC_FINISHED``, ``CALC_FAILED``, ``RESET``, and the data events)
+    keeps the new phase.  The job is already over; rolling back would
+    leave Calculate disabled and skip the caller's dialog close.  A
+    refresh failure on those events is not propagated.
     """
     state = current_state(view)
     if not allows(state, event):
@@ -122,12 +125,27 @@ def commit(view, event, **kwargs):
     try:
         reflect(view, new_state)
     except Exception:
+        if event in _ROLL_BACK_WHEN_REFRESH_FAILS:
+            try:
+                reflect(view, state)
+            except Exception:
+                view.app_state = state
+            raise
         try:
-            reflect(view, state)
+            reflect(view, new_state)
         except Exception:
-            view.app_state = state
-        raise
+            view.app_state = new_state
     return CommitResult(new_state, True)
+
+
+# Starting these leaves a job that has not begun.  A failed refresh must
+# not report that job as running.  Every other event is a settle, a
+# finish, or a data change: keep the new phase.
+_ROLL_BACK_WHEN_REFRESH_FAILS = frozenset({
+    Event.CINEMA_STARTED,
+    Event.MOTION_STARTED,
+    Event.CALC_STARTED,
+})
 
 
 def refuse(view, action):

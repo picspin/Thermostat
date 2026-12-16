@@ -303,12 +303,15 @@ class ThermometryController:
             # A close error must not swallow the message about the start.
             try:
                 self._close_motion_dialog()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            try:
                 self._restore_cursor()
             except Exception:
                 import traceback
                 traceback.print_exc()
-            finally:
-                commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             self.view.show_error(f"Error starting motion correction: {exc}")
 
     def _registration_config_for_run(self):
@@ -409,8 +412,16 @@ class ThermometryController:
         # MOTION_RUNNING for the rest of the session.
         produced = False
         try:
-            self._close_motion_dialog()
-            self._restore_cursor()
+            try:
+                self._close_motion_dialog()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            try:
+                self._restore_cursor()
+            except Exception:
+                import traceback
+                traceback.print_exc()
             if self._motion_cancelled:
                 self.view.update_status("Motion correction cancelled")
                 return
@@ -513,21 +524,31 @@ class ThermometryController:
         self._motion_generation = getattr(self, "_motion_generation", 0) + 1
         try:
             self._close_motion_dialog()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        try:
             self._restore_cursor()
         except Exception:
             import traceback
             traceback.print_exc()
-        finally:
-            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+        commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
         if hasattr(self.view, "update_status"):
             self.view.update_status("Cancelling motion correction...")
 
     def _close_motion_dialog(self):
         dialog = getattr(self, "_motion_dialog", None)
-        self._motion_dialog = None
-        if dialog is not None:
+        if dialog is None:
+            return
+        try:
             dialog.blockSignals(True)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        try:
             dialog.close()
+        finally:
+            self._motion_dialog = None
 
     def _set_wait_cursor(self):
         if QApplication.instance() is None:
