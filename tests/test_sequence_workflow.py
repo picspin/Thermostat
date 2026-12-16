@@ -14,7 +14,7 @@ from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from mvc.controllers.advanced_features_controller import AdvancedFeaturesController
 from mvc.controllers.thermometry_controller import ThermometryController
-from mvc.models.app_state import AppState, Event, Phase
+from mvc.models.app_state import Action, AppState, Event, Phase
 from mvc.controllers.app_phase import commit
 from mvc.views.thermometry_view import ThermometryView
 
@@ -993,21 +993,21 @@ def test_closing_the_motion_dialog_still_settles_the_phase():
     thermo._motion_dialog = _BadClose()
     thermo._motion_cancelled = False
     thermo._motion_generation = 4
-    thermo._wait_cursor = False
-    try:
-        thermo._finish_background_registration(
-            None,
-            "registration blew up",
-            37.0,
-            False,
-            False,
-            thermo._image_snapshot(),
-            4,
-        )
-    except RuntimeError as exc:
-        assert "close failed" in str(exc)
-    else:
-        raise AssertionError("close error was swallowed")
+    thermo._wait_cursor = True
+    thermo._finish_background_registration(
+        None,
+        "registration blew up",
+        37.0,
+        False,
+        False,
+        thermo._image_snapshot(),
+        4,
+    )
+    # close() failed and was contained, so the result path still ran and
+    # the wait cursor was restored.
+    assert thermo._motion_dialog is None
+    assert thermo._wait_cursor is False
+    assert any("registration blew up" in item for item in view.errors)
     assert view.app_state.phase is not Phase.MOTION_RUNNING
     assert view.calc_button.enabled is True
 
@@ -1060,18 +1060,28 @@ def test_cinema_menu_actions_follow_the_phase():
     _app()
     view = ThermometryView()
     try:
+        assert set(view._gated_actions) == {
+            Action.LOAD_BASELINE,
+            Action.LOAD_SEQUENCE,
+            Action.LOAD_B0,
+            Action.CINEMA,
+            Action.THERMOSTAT,
+            Action.RESET,
+        }
         gated = [
             widget
             for widgets in view._gated_actions.values()
             for widget in widgets
         ]
-        assert gated
+        assert len(gated) == 8
+        originals = [widget.toolTip() for widget in gated]
         assert all(widget.isEnabled() for widget in gated)
         commit(view, Event.CINEMA_STARTED)
         assert all(not widget.isEnabled() for widget in gated)
         assert all("already running" in widget.toolTip() for widget in gated)
         commit(view, Event.CINEMA_FINISHED)
         assert all(widget.isEnabled() for widget in gated)
+        assert [widget.toolTip() for widget in gated] == originals
     finally:
         view.close()
 
@@ -1112,8 +1122,9 @@ def test_cancel_still_reports_when_the_dialog_close_fails():
 
     thermo._motion_dialog = _BadClose()
     thermo._motion_generation = 1
-    thermo._wait_cursor = False
+    thermo._wait_cursor = True
     thermo._cancel_motion_correction()
     assert view.app_state.phase is not Phase.MOTION_RUNNING
     assert view.calc_button.enabled is True
+    assert thermo._wait_cursor is False
     assert any("Cancelling motion correction" in item for item in view.statuses)
