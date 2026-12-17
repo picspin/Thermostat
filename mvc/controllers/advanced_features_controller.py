@@ -283,8 +283,12 @@ class AdvancedFeaturesController:
             traceback.print_exc()
         try:
             dialog.close()
-        finally:
-            self.progress_dialog = None
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            # Leave the reference so a later finish or failure can try again.
+            return
+        self.progress_dialog = None
     
     def update_cinema_progress(self, current, total):
         """Update progress dialog."""

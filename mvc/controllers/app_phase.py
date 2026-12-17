@@ -6,6 +6,7 @@ the side effect in that case; ignoring ``applied`` re-opens the hole where
 the phase and the work disagree.
 """
 
+import traceback
 from dataclasses import dataclass
 
 from mvc.models.app_state import (
@@ -62,6 +63,12 @@ def apply_button_tooltip(button, reason):
     A flag marks tips this helper wrote, so a base tooltip that happens to
     say "already running" is still saved and restored.  The real window and
     the test-double path both use this.
+
+    The caller-owned base is captured only while the visible tip is not one
+    this helper wrote.  A ``setToolTip`` during a block is overwritten on
+    the next refresh and is not stored; the text from before the block is
+    what comes back.  Construction-time tips are the only ones the window
+    sets today.
     """
     current = button.toolTip() if hasattr(button, "toolTip") else ""
     if reason:
@@ -116,7 +123,9 @@ def commit(view, event, **kwargs):
     ``CALC_FINISHED``, ``CALC_FAILED``, ``RESET``, and the data events)
     keeps the new phase.  The job is already over; rolling back would
     leave Calculate disabled and skip the caller's dialog close.  A
-    refresh failure on those events is not propagated.
+    refresh failure on those events is printed and not propagated.  If
+    both attempts fail, widgets can stay on the previous gate (disabled
+    buttons, block tooltips) until the next reflect that succeeds.
     """
     state = current_state(view)
     if not allows(state, event):
@@ -131,9 +140,11 @@ def commit(view, event, **kwargs):
             except Exception:
                 view.app_state = state
             raise
+        traceback.print_exc()
         try:
             reflect(view, new_state)
         except Exception:
+            traceback.print_exc()
             view.app_state = new_state
     return CommitResult(new_state, True)
 

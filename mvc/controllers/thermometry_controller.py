@@ -547,8 +547,13 @@ class ThermometryController:
             traceback.print_exc()
         try:
             dialog.close()
-        finally:
-            self._motion_dialog = None
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            # Leave the reference so a later cancel or finish can try again.
+            # Dropping it here orphans an open dialog whose signals are blocked.
+            return
+        self._motion_dialog = None
 
     def _set_wait_cursor(self):
         if QApplication.instance() is None:
