@@ -261,6 +261,12 @@ def _refresh_fails_on(phase):
     return view
 
 
+def _assert_one_traceback(capsys):
+    err = capsys.readouterr().err
+    assert err.count("Traceback") == 1
+    assert "refresh failed" in err
+
+
 def test_settle_events_keep_the_phase_and_log_a_failed_refresh(capsys):
     motion = _refresh_fails_on(Phase.LOADED)
     motion.app_state = AppState(
@@ -269,6 +275,7 @@ def test_settle_events_keep_the_phase_and_log_a_failed_refresh(capsys):
     settled = commit(motion, Event.MOTION_SETTLED, produced_temperature=False)
     assert settled.applied is True
     assert motion.app_state.phase is Phase.LOADED
+    _assert_one_traceback(capsys)
 
     reset = _refresh_fails_on(Phase.EMPTY)
     reset.app_state = AppState(
@@ -277,14 +284,46 @@ def test_settle_events_keep_the_phase_and_log_a_failed_refresh(capsys):
     cleared = commit(reset, Event.RESET)
     assert cleared.applied is True
     assert reset.app_state.phase is Phase.EMPTY
+    _assert_one_traceback(capsys)
 
     loaded = _refresh_fails_on(Phase.LOADED)
     loaded.app_state = AppState()
     data = commit(loaded, Event.DATA_LOADED)
     assert data.applied is True
     assert loaded.app_state.phase is Phase.LOADED
+    _assert_one_traceback(capsys)
 
-    assert "refresh failed" in capsys.readouterr().err
+    finished = _refresh_fails_on(Phase.READY)
+    finished.app_state = AppState(phase=Phase.CALCULATING, images_ready=True)
+    done = commit(finished, Event.CALC_FINISHED)
+    assert done.applied is True
+    assert finished.app_state.phase is Phase.READY
+    _assert_one_traceback(capsys)
+
+    failed = _refresh_fails_on(Phase.LOADED)
+    failed.app_state = AppState(phase=Phase.CALCULATING, images_ready=True)
+    missed = commit(failed, Event.CALC_FAILED)
+    assert missed.applied is True
+    assert failed.app_state.phase is Phase.LOADED
+    _assert_one_traceback(capsys)
+
+
+def test_a_settle_refresh_that_fails_once_is_retried_quietly(capsys):
+    view = type("V", (), {"sequence_busy": False})()
+    view.app_state = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True)
+    calls = {"n": 0}
+
+    def _apply(state):
+        calls["n"] += 1
+        if calls["n"] == 1 and state.phase is not Phase.CINEMA_RUNNING:
+            raise RuntimeError("refresh failed once")
+
+    view.apply_app_state = _apply
+    result = commit(view, Event.CINEMA_FINISHED)
+    assert result.applied is True
+    assert view.app_state.phase is Phase.LOADED
+    assert calls["n"] == 2
+    assert capsys.readouterr().err == ""
 
 
 def test_a_tooltip_edited_while_blocked_is_not_kept():
