@@ -140,11 +140,12 @@ def commit(view, event, **kwargs):
             except Exception:
                 view.app_state = state
             raise
-        traceback.print_exc()
         try:
             reflect(view, new_state)
         except Exception:
-            traceback.print_exc()
+            # One traceback, without the failed first attempt chained on.
+            # Printing both dumped the same failure three times.
+            traceback.print_exc(chain=False)
             view.app_state = new_state
     return CommitResult(new_state, True)
 

@@ -1109,6 +1109,77 @@ def test_cinema_refresh_failure_does_not_leave_cinema_running():
     assert any("refresh failed" in item for item in view.errors)
 
 
+def test_a_dialog_that_failed_to_close_is_closed_on_the_next_attempt():
+    _view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+
+    class _Dialog:
+        def __init__(self):
+            self.closes = 0
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closes += 1
+            if self.closes == 1:
+                raise RuntimeError("close failed")
+
+    dialog = _Dialog()
+    thermo._motion_dialog = dialog
+    thermo._close_motion_dialog()
+    assert thermo._motion_dialog is dialog
+    thermo._close_motion_dialog()
+    assert thermo._motion_dialog is None
+    assert dialog.closes == 2
+
+
+def test_a_new_motion_dialog_closes_the_one_still_open(monkeypatch):
+    import mvc.controllers.thermometry_controller as thermo_module
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _FakeProgress)
+    _view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+
+    class _Old:
+        def __init__(self):
+            self.closed = False
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    old = _Old()
+    thermo._motion_dialog = old
+    thermo._show_motion_dialog()
+    assert old.closed is True
+    assert thermo._motion_dialog is not old
+
+
+def test_show_cinema_dialog_closes_a_progress_dialog_that_stayed_open():
+    view = _GateView()
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+
+    class _Old:
+        def __init__(self):
+            self.closed = False
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    old = _Old()
+    cinema.progress_dialog = old
+    cinema.show_cinema_dialog([])
+    assert old.closed is True
+    assert cinema.progress_dialog is None
+    assert any("Failed to generate" in item for item in view.errors)
+
+
 def test_cinema_failure_still_reports_when_the_progress_close_fails():
     view = _GateView()
     view.app_state = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True)

@@ -491,6 +491,9 @@ class ThermometryController:
         )
 
     def _show_motion_dialog(self):
+        # A previous close() may have left the dialog open.  Close that
+        # one before replacing the reference, or it is orphaned.
+        self._close_motion_dialog()
         parent = self.view if isinstance(self.view, QWidget) else None
         dialog = QProgressDialog(
             "Applying motion correction...",

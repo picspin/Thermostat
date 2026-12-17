@@ -135,6 +135,9 @@ class AdvancedFeaturesController:
                 self.view.show_error("A temperature sequence is already running")
                 return
 
+            # A previous close() may have left the dialog open.  Close that
+            # one before replacing the reference, or it is orphaned.
+            self._close_cinema_progress()
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
             # Cancel stops before the next frame; it does not change a frame
@@ -298,12 +301,9 @@ class AdvancedFeaturesController:
     
     def show_cinema_dialog(self, temperature_sequence):
         """Show cinema dialog with the calculated temperature sequence."""
-        # Close progress dialog if it exists.  Block signals so the window
-        # close is not treated as another cancel request.
-        if hasattr(self, 'progress_dialog') and self.progress_dialog:
-            self.progress_dialog.blockSignals(True)
-            self.progress_dialog.close()
-            self.progress_dialog = None
+        # Same close path as cancel and failure, including a dialog whose
+        # previous close() raised and is still referenced.
+        self._close_cinema_progress()
         
         # Store the temperature sequence in the view for later use by thermostat
         self.view.temperature_sequence = temperature_sequence
