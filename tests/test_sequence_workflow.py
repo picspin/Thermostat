@@ -1005,7 +1005,8 @@ def test_closing_the_motion_dialog_still_settles_the_phase():
     )
     # close() failed and was contained, so the result path still ran and
     # the wait cursor was restored.
-    assert thermo._motion_dialog is None
+    # close() failed, so the reference stays and the next cleanup can retry.
+    assert thermo._motion_dialog is not None
     assert thermo._wait_cursor is False
     assert any("registration blew up" in item for item in view.errors)
     assert view.app_state.phase is not Phase.MOTION_RUNNING
@@ -1106,6 +1107,26 @@ def test_cinema_refresh_failure_does_not_leave_cinema_running():
     assert view.calc_button.enabled is True
     assert cinema._cinema_job.started is False
     assert any("refresh failed" in item for item in view.errors)
+
+
+def test_cinema_failure_still_reports_when_the_progress_close_fails():
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.CINEMA_RUNNING, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+
+    class _BadClose:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    cinema.progress_dialog = _BadClose()
+    cinema._cinema_failed("worker failed")
+    assert cinema.progress_dialog is not None
+    assert any("worker failed" in item for item in view.errors)
+    assert view.app_state.phase is not Phase.CINEMA_RUNNING
 
 
 def test_cancel_still_reports_when_the_dialog_close_fails():

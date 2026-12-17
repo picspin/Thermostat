@@ -250,6 +250,56 @@ def test_finish_keeps_the_new_phase_when_the_refresh_raises():
     assert view.app_state.phase is Phase.LOADED
 
 
+def _refresh_fails_on(phase):
+    view = type("V", (), {"sequence_busy": False})()
+
+    def _apply(state):
+        if state.phase is phase:
+            raise RuntimeError("refresh failed")
+
+    view.apply_app_state = _apply
+    return view
+
+
+def test_settle_events_keep_the_phase_and_log_a_failed_refresh(capsys):
+    motion = _refresh_fails_on(Phase.LOADED)
+    motion.app_state = AppState(
+        phase=Phase.MOTION_RUNNING, motion_pending=True, images_ready=True
+    )
+    settled = commit(motion, Event.MOTION_SETTLED, produced_temperature=False)
+    assert settled.applied is True
+    assert motion.app_state.phase is Phase.LOADED
+
+    reset = _refresh_fails_on(Phase.EMPTY)
+    reset.app_state = AppState(
+        phase=Phase.READY, temperature_ready=True, images_ready=True
+    )
+    cleared = commit(reset, Event.RESET)
+    assert cleared.applied is True
+    assert reset.app_state.phase is Phase.EMPTY
+
+    loaded = _refresh_fails_on(Phase.LOADED)
+    loaded.app_state = AppState()
+    data = commit(loaded, Event.DATA_LOADED)
+    assert data.applied is True
+    assert loaded.app_state.phase is Phase.LOADED
+
+    assert "refresh failed" in capsys.readouterr().err
+
+
+def test_a_tooltip_edited_while_blocked_is_not_kept():
+    """Base is captured only while the tip is not one this helper wrote."""
+    view = type("V", (), {"sequence_busy": False})()
+    view.calc_button = _TipButton()
+    view.calc_button.tip = "original"
+    commit(view, Event.CINEMA_STARTED)
+    view.calc_button.tip = "edited while blocked"
+    commit(view, Event.MOTION_SETTLED)
+    assert "already running" in view.calc_button.tip
+    commit(view, Event.CINEMA_FINISHED)
+    assert view.calc_button.tip == "original"
+
+
 def test_start_rollback_forces_the_old_phase_when_restore_also_fails():
     view = type("V", (), {"sequence_busy": False})()
     view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
