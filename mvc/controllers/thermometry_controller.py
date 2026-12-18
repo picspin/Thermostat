@@ -305,7 +305,12 @@ class ThermometryController:
             # print the same close() error again.
             import traceback
             traceback.print_exc()
-            self._close_motion_dialog(log=False)
+            # A retry of the dialog we already failed to close stays quiet.
+            # Any other failure is the first close of the dialog this
+            # attempt opened, and that failure is logged.
+            self._close_motion_dialog(
+                log="Could not close the previous" not in str(exc)
+            )
             try:
                 self._restore_cursor()
             except Exception:
@@ -461,7 +466,9 @@ class ThermometryController:
             self._motion_job = BackgroundCall()
         if not hasattr(self, "_motion_cancelled"):
             self._motion_cancelled = False
+        if not hasattr(self, "_motion_dialog"):
             self._motion_dialog = None
+        if not hasattr(self, "_wait_cursor"):
             self._wait_cursor = False
 
     def _pixel_spacing(self):
@@ -550,9 +557,8 @@ class ThermometryController:
         try:
             dialog.blockSignals(True)
         except Exception:
-            if log:
-                import traceback
-                traceback.print_exc()
+            import traceback
+            traceback.print_exc()
         try:
             dialog.close()
         except Exception:
