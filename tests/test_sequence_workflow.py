@@ -1133,6 +1133,60 @@ def test_a_dialog_that_failed_to_close_is_closed_on_the_next_attempt():
     assert dialog.closes == 2
 
 
+def test_a_second_close_failure_does_not_replace_the_open_dialog(monkeypatch):
+    import mvc.controllers.thermometry_controller as thermo_module
+
+    class _MustNotBuild:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("built a dialog that would orphan the open one")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _MustNotBuild)
+    _view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+
+    class _Sticky:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    sticky = _Sticky()
+    thermo._motion_dialog = sticky
+    try:
+        thermo._show_motion_dialog()
+    except RuntimeError as exc:
+        assert "previous motion" in str(exc)
+    else:
+        raise AssertionError("a dialog that will not close was replaced")
+    assert thermo._motion_dialog is sticky
+
+
+def test_a_cinema_start_keeps_a_progress_dialog_that_will_not_close():
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+
+    class _Sticky:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    sticky = _Sticky()
+    cinema.progress_dialog = sticky
+    cinema.generate_cinema()
+    assert cinema.progress_dialog is sticky
+    assert view.app_state.phase is not Phase.CINEMA_RUNNING
+    assert any("previous Cinema" in item for item in view.errors)
+
+
 def test_a_new_motion_dialog_closes_the_one_still_open(monkeypatch):
     import mvc.controllers.thermometry_controller as thermo_module
 
