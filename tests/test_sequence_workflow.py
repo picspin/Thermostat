@@ -1162,7 +1162,7 @@ def test_a_second_close_failure_does_not_replace_the_open_dialog(monkeypatch):
     assert thermo._motion_dialog is sticky
 
 
-def test_a_cinema_start_keeps_a_progress_dialog_that_will_not_close():
+def test_a_cinema_start_keeps_a_progress_dialog_that_will_not_close(capsys):
     view = _GateView()
     view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
     cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
@@ -1183,8 +1183,77 @@ def test_a_cinema_start_keeps_a_progress_dialog_that_will_not_close():
     cinema.progress_dialog = sticky
     cinema.generate_cinema()
     assert cinema.progress_dialog is sticky
-    assert view.app_state.phase is not Phase.CINEMA_RUNNING
+    assert view.app_state.phase is Phase.LOADED
+    assert cinema._cinema_job.started is False
     assert any("previous Cinema" in item for item in view.errors)
+    assert capsys.readouterr().err.count("Traceback") == 1
+
+
+def test_motion_calculate_keeps_a_dialog_that_will_not_close(monkeypatch, capsys):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _MustNotBuild:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("built a dialog that would orphan the open one")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _MustNotBuild)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+
+    class _Sticky:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    sticky = _Sticky()
+    # A previous run already initialised the job fields.  Otherwise
+    # _ensure_motion_job clears a dialog that was set first.
+    thermo._motion_cancelled = False
+    thermo._wait_cursor = False
+    thermo._motion_dialog = sticky
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    assert thermo._motion_dialog is sticky
+    assert view.app_state.phase is Phase.LOADED
+    assert view.calc_button.enabled is True
+    assert thermo._wait_cursor is False
+    assert not thermo.registrar.started.is_set()
+    assert any("previous motion" in item for item in view.errors)
+    assert capsys.readouterr().err.count("Traceback") == 1
+
+
+def test_a_cinema_start_closes_a_leftover_dialog_then_opens_one(monkeypatch):
+    _install_widget_fakes(monkeypatch)
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+
+    class _Old:
+        def __init__(self):
+            self.closed = False
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    old = _Old()
+    cinema.progress_dialog = old
+    cinema.generate_cinema()
+    assert old.closed is True
+    assert cinema.progress_dialog is not old
+    assert cinema._cinema_job.started is True
+    assert view.app_state.phase is Phase.CINEMA_RUNNING
 
 
 def test_a_new_motion_dialog_closes_the_one_still_open(monkeypatch):
