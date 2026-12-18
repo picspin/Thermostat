@@ -332,6 +332,12 @@ class _Widget:
     def show(self):
         self.visible = True
 
+    def raise_(self):
+        return None
+
+    def activateWindow(self):
+        return None
+
     def exec_(self):
         raise AssertionError("dialog must not be application-modal")
 
@@ -1222,6 +1228,62 @@ def test_motion_calculate_keeps_a_dialog_that_will_not_close(monkeypatch, capsys
     assert capsys.readouterr().err.count("Traceback") == 1
 
 
+def test_a_blocking_signal_failure_is_logged_once(capsys):
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+
+    class _Sticky:
+        def blockSignals(self, _blocked):
+            raise RuntimeError("block failed")
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    sticky = _Sticky()
+    cinema.progress_dialog = sticky
+    cinema.generate_cinema()
+    err = capsys.readouterr().err
+    assert err.count("Traceback") == 2
+    assert "block failed" in err
+    assert "close failed" in err
+    assert cinema.progress_dialog is sticky
+    assert view.app_state.phase is Phase.LOADED
+
+
+def test_the_first_close_of_a_new_motion_dialog_is_logged(monkeypatch, capsys):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _CloseFails(_FakeProgress):
+        def close(self):
+            raise RuntimeError("close failed")
+
+    class _BadStart(_Job):
+        def start(self, *_args):
+            raise RuntimeError("job start failed")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _CloseFails)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    thermo._motion_job = _BadStart()
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    err = capsys.readouterr().err
+    assert "job start failed" in err
+    assert "close failed" in err
+    assert err.count("Traceback") == 2
+    assert thermo._motion_dialog is not None
+    assert view.app_state.phase is Phase.LOADED
+    assert not thermo.registrar.started.is_set()
+
+
 def test_the_first_close_of_a_new_cinema_dialog_is_logged(monkeypatch, capsys):
     import mvc.controllers.advanced_features_controller as features
 
@@ -1248,16 +1310,83 @@ def test_the_first_close_of_a_new_cinema_dialog_is_logged(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "job start failed" in err
     assert "close failed" in err
+    assert err.count("Traceback") == 2
     assert cinema.progress_dialog is not None
     assert view.app_state.phase is Phase.LOADED
 
 
 def test_show_cinema_dialog_closes_a_leftover_before_the_player(monkeypatch):
+    import numpy as np
     import mvc.controllers.advanced_features_controller as features
 
+    class _Slider(_Widget):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__(*_args, **_kwargs)
+            del self.value
+            self._reading = 0
+            self.valueChanged = _Signal()
+
+        def setMinimum(self, *_args):
+            return None
+
+        def setMaximum(self, *_args):
+            return None
+
+        def setTickPosition(self, *_args):
+            return None
+
+        def setTickInterval(self, *_args):
+            return None
+
+        def setValue(self, value):
+            self._reading = value
+
+        def value(self):
+            return self._reading
+
+    class _Timer:
+        def __init__(self):
+            self.timeout = _Signal()
+
+        def setInterval(self, *_args):
+            return None
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+    class _Image:
+        def set_array(self, *_args):
+            return None
+
+    class _Bar:
+        def set_label(self, *_args):
+            return None
+
+    class _Fig:
+        def colorbar(self, *_args, **_kwargs):
+            return _Bar()
+
+    class _PlayerAxes(_Axes):
+        def imshow(self, *_args, **_kwargs):
+            return _Image()
+
+        def set_xticks(self, *_args):
+            return None
+
+        def set_yticks(self, *_args):
+            return None
+
     _install_widget_fakes(monkeypatch)
-    monkeypatch.setattr(features, "QSlider", _Widget)
+    _Slider.TicksBelow = features.QSlider.TicksBelow
+    monkeypatch.setattr(features, "QSlider", _Slider)
+    monkeypatch.setattr(features, "QTimer", _Timer)
+    monkeypatch.setattr(features.plt, "subplots", lambda: (_Fig(), _PlayerAxes()))
     view = _GateView()
+    view.window_center_input = _Spin()
+    view.window_width_input = _Spin()
     cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
     cinema.view = view
     cinema._show_thermal_dose = lambda _sequence: None
@@ -1274,15 +1403,13 @@ def test_show_cinema_dialog_closes_a_leftover_before_the_player(monkeypatch):
 
     old = _Old()
     cinema.progress_dialog = old
-    frame = type("Frame", (), {})()
-    try:
-        # The player widgets after the close are not what this checks.
-        cinema.show_cinema_dialog([frame])
-    except Exception:
-        pass
+    frame = np.zeros((2, 2))
+    cinema.show_cinema_dialog([frame])
     assert old.closed is True
     assert cinema.progress_dialog is None
     assert view.temperature_sequence == [frame]
+    assert cinema._cinema_dialog.visible is True
+    assert cinema._cinema_dialog.title == "Temperature Map Cinema"
 
 
 def test_a_cinema_start_closes_a_leftover_dialog_then_opens_one(monkeypatch):

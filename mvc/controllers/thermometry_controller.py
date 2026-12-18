@@ -17,6 +17,14 @@ from mvc.models.registration import (
 from datetime import datetime
 import csv
 
+class _DialogStillOpen(RuntimeError):
+    """This attempt already logged a close that left the dialog open.
+
+    The handler retries that close without logging it again.  The type,
+    not the message text, is what marks the retry.
+    """
+
+
 class ThermometryController:
     def __init__(self, model, view, registrar=None, registration_config=None):
         """Initialize the controller with model and view references.
@@ -304,13 +312,12 @@ class ThermometryController:
             # One trace for the start failure.  The close retry must not
             # print the same close() error again.
             import traceback
-            traceback.print_exc()
-            # A retry of the dialog we already failed to close stays quiet.
-            # Any other failure is the first close of the dialog this
-            # attempt opened, and that failure is logged.
-            self._close_motion_dialog(
-                log="Could not close the previous" not in str(exc)
-            )
+            # The dialog-still-open error was already traced by that close.
+            # Any other failure is traced here, and its close is a first try.
+            retry = isinstance(exc, _DialogStillOpen)
+            if not retry:
+                traceback.print_exc()
+            self._close_motion_dialog(log=not retry)
             try:
                 self._restore_cursor()
             except Exception:
@@ -500,9 +507,9 @@ class ThermometryController:
         # A previous close() may have left the dialog open.  Close that
         # one before replacing the reference.  If it still will not
         # close, keep it: assigning a new dialog would orphan it.
-        self._close_motion_dialog(log=False)
+        self._close_motion_dialog(log=True)
         if getattr(self, "_motion_dialog", None) is not None:
-            raise RuntimeError(
+            raise _DialogStillOpen(
                 "Could not close the previous motion correction dialog"
             )
         parent = self.view if isinstance(self.view, QWidget) else None
@@ -557,14 +564,15 @@ class ThermometryController:
         try:
             dialog.blockSignals(True)
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc(chain=False)
         try:
             dialog.close()
         except Exception:
             if log:
                 import traceback
-                traceback.print_exc()
+                traceback.print_exc(chain=False)
             # Leave the reference so a later cancel or finish can try again.
             # Dropping it here orphans an open dialog whose signals are blocked.
             return

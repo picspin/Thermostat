@@ -30,6 +30,14 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 import matplotlib.animation as animation
 
+class _DialogStillOpen(RuntimeError):
+    """This attempt already logged a close that left the dialog open.
+
+    The handler retries that close without logging it again.  The type,
+    not the message text, is what marks the retry.
+    """
+
+
 class AdvancedFeaturesController:
     """Controller for advanced features like Cinema and Thermostat."""
     
@@ -138,9 +146,10 @@ class AdvancedFeaturesController:
             # A previous close() may have left the dialog open.  Close that
             # one before replacing the reference.  If it still will not
             # close, keep it: assigning a new dialog would orphan it.
-            self._close_cinema_progress(log=False)
+            # First try logs.  A retry in the handler below stays quiet.
+            self._close_cinema_progress(log=True)
             if getattr(self, "progress_dialog", None) is not None:
-                raise RuntimeError(
+                raise _DialogStillOpen(
                     "Could not close the previous Cinema progress dialog"
                 )
             # Create progress dialog.  The sequence itself runs on a worker,
@@ -205,17 +214,16 @@ class AdvancedFeaturesController:
             
         except Exception as e:
             import traceback
-            traceback.print_exc()
+            # The dialog-still-open error was already traced by that close.
+            # Any other failure is traced here, and its close is a first try.
+            retry = isinstance(e, _DialogStillOpen)
+            if not retry:
+                traceback.print_exc()
             # An error before this call entered Cinema must not finish a
             # sequence that was already running.
             if entered:
                 commit(self.view, Event.CINEMA_FINISHED)
-                # A retry of the dialog we already failed to close stays
-                # quiet.  Any other failure is the first close of the dialog
-                # this attempt opened, and that failure is logged.
-                self._close_cinema_progress(
-                    log="Could not close the previous" not in str(e)
-                )
+                self._close_cinema_progress(log=not retry)
             self.view.show_error(f"Error generating cinema: {str(e)}")
 
     def _registration_config_for_run(self):
@@ -289,14 +297,15 @@ class AdvancedFeaturesController:
         try:
             dialog.blockSignals(True)
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc(chain=False)
         try:
             dialog.close()
         except Exception:
             if log:
                 import traceback
-                traceback.print_exc()
+                traceback.print_exc(chain=False)
             # Leave the reference so a later finish or failure can try again.
             return
         self.progress_dialog = None
