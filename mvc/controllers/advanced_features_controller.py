@@ -136,8 +136,13 @@ class AdvancedFeaturesController:
                 return
 
             # A previous close() may have left the dialog open.  Close that
-            # one before replacing the reference, or it is orphaned.
+            # one before replacing the reference.  If it still will not
+            # close, keep it: assigning a new dialog would orphan it.
             self._close_cinema_progress()
+            if getattr(self, "progress_dialog", None) is not None:
+                raise RuntimeError(
+                    "Could not close the previous Cinema progress dialog"
+                )
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
             # Cancel stops before the next frame; it does not change a frame
