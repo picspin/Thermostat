@@ -138,7 +138,7 @@ class AdvancedFeaturesController:
             # A previous close() may have left the dialog open.  Close that
             # one before replacing the reference.  If it still will not
             # close, keep it: assigning a new dialog would orphan it.
-            self._close_cinema_progress()
+            self._close_cinema_progress(log=False)
             if getattr(self, "progress_dialog", None) is not None:
                 raise RuntimeError(
                     "Could not close the previous Cinema progress dialog"
@@ -210,10 +210,9 @@ class AdvancedFeaturesController:
             # sequence that was already running.
             if entered:
                 commit(self.view, Event.CINEMA_FINISHED)
-                try:
-                    self._close_cinema_progress()
-                except Exception:
-                    traceback.print_exc()
+                # The failure above is already traced.  Do not trace the
+                # same close() again.
+                self._close_cinema_progress(log=False)
             self.view.show_error(f"Error generating cinema: {str(e)}")
 
     def _registration_config_for_run(self):
@@ -280,20 +279,22 @@ class AdvancedFeaturesController:
             traceback.print_exc()
         self.view.show_error(f"Error generating cinema: {message}")
 
-    def _close_cinema_progress(self):
+    def _close_cinema_progress(self, log=True):
         dialog = getattr(self, "progress_dialog", None)
         if dialog is None:
             return
         try:
             dialog.blockSignals(True)
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc()
         try:
             dialog.close()
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc()
             # Leave the reference so a later finish or failure can try again.
             return
         self.progress_dialog = None

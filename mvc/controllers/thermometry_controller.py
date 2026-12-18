@@ -301,15 +301,14 @@ class ThermometryController:
             # The phase was already MOTION_RUNNING.  Roll it back even if
             # closing the dialog raises, or Calculate stays disabled.
             # A close error must not swallow the message about the start.
-            try:
-                self._close_motion_dialog()
-            except Exception:
-                import traceback
-                traceback.print_exc()
+            # One trace for the start failure.  The close retry must not
+            # print the same close() error again.
+            import traceback
+            traceback.print_exc()
+            self._close_motion_dialog(log=False)
             try:
                 self._restore_cursor()
             except Exception:
-                import traceback
                 traceback.print_exc()
             commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
             self.view.show_error(f"Error starting motion correction: {exc}")
@@ -494,7 +493,7 @@ class ThermometryController:
         # A previous close() may have left the dialog open.  Close that
         # one before replacing the reference.  If it still will not
         # close, keep it: assigning a new dialog would orphan it.
-        self._close_motion_dialog()
+        self._close_motion_dialog(log=False)
         if getattr(self, "_motion_dialog", None) is not None:
             raise RuntimeError(
                 "Could not close the previous motion correction dialog"
@@ -544,20 +543,22 @@ class ThermometryController:
         if hasattr(self.view, "update_status"):
             self.view.update_status("Cancelling motion correction...")
 
-    def _close_motion_dialog(self):
+    def _close_motion_dialog(self, log=True):
         dialog = getattr(self, "_motion_dialog", None)
         if dialog is None:
             return
         try:
             dialog.blockSignals(True)
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc()
         try:
             dialog.close()
         except Exception:
-            import traceback
-            traceback.print_exc()
+            if log:
+                import traceback
+                traceback.print_exc()
             # Leave the reference so a later cancel or finish can try again.
             # Dropping it here orphans an open dialog whose signals are blocked.
             return
