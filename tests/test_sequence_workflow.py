@@ -1211,10 +1211,6 @@ def test_motion_calculate_keeps_a_dialog_that_will_not_close(monkeypatch, capsys
             raise RuntimeError("close failed")
 
     sticky = _Sticky()
-    # A previous run already initialised the job fields.  Otherwise
-    # _ensure_motion_job clears a dialog that was set first.
-    thermo._motion_cancelled = False
-    thermo._wait_cursor = False
     thermo._motion_dialog = sticky
     thermo.begin_calculate_temperature(37.0, False, False, True)
     assert thermo._motion_dialog is sticky
@@ -1224,6 +1220,69 @@ def test_motion_calculate_keeps_a_dialog_that_will_not_close(monkeypatch, capsys
     assert not thermo.registrar.started.is_set()
     assert any("previous motion" in item for item in view.errors)
     assert capsys.readouterr().err.count("Traceback") == 1
+
+
+def test_the_first_close_of_a_new_cinema_dialog_is_logged(monkeypatch, capsys):
+    import mvc.controllers.advanced_features_controller as features
+
+    class _CloseFails(_Widget):
+        def close(self):
+            raise RuntimeError("close failed")
+
+    _install_widget_fakes(monkeypatch)
+    monkeypatch.setattr(features, "QDialog", _CloseFails)
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+
+    class _BadStart(_Job):
+        def start(self, *_args):
+            raise RuntimeError("job start failed")
+
+    cinema._cinema_job = _BadStart()
+    cinema.generate_cinema()
+    err = capsys.readouterr().err
+    assert "job start failed" in err
+    assert "close failed" in err
+    assert cinema.progress_dialog is not None
+    assert view.app_state.phase is Phase.LOADED
+
+
+def test_show_cinema_dialog_closes_a_leftover_before_the_player(monkeypatch):
+    import mvc.controllers.advanced_features_controller as features
+
+    _install_widget_fakes(monkeypatch)
+    monkeypatch.setattr(features, "QSlider", _Widget)
+    view = _GateView()
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema._show_thermal_dose = lambda _sequence: None
+
+    class _Old:
+        def __init__(self):
+            self.closed = False
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    old = _Old()
+    cinema.progress_dialog = old
+    frame = type("Frame", (), {})()
+    try:
+        # The player widgets after the close are not what this checks.
+        cinema.show_cinema_dialog([frame])
+    except Exception:
+        pass
+    assert old.closed is True
+    assert cinema.progress_dialog is None
+    assert view.temperature_sequence == [frame]
 
 
 def test_a_cinema_start_closes_a_leftover_dialog_then_opens_one(monkeypatch):

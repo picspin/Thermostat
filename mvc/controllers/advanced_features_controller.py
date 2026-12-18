@@ -210,9 +210,12 @@ class AdvancedFeaturesController:
             # sequence that was already running.
             if entered:
                 commit(self.view, Event.CINEMA_FINISHED)
-                # The failure above is already traced.  Do not trace the
-                # same close() again.
-                self._close_cinema_progress(log=False)
+                # A retry of the dialog we already failed to close stays
+                # quiet.  Any other failure is the first close of the dialog
+                # this attempt opened, and that failure is logged.
+                self._close_cinema_progress(
+                    log="Could not close the previous" not in str(e)
+                )
             self.view.show_error(f"Error generating cinema: {str(e)}")
 
     def _registration_config_for_run(self):
@@ -286,9 +289,8 @@ class AdvancedFeaturesController:
         try:
             dialog.blockSignals(True)
         except Exception:
-            if log:
-                import traceback
-                traceback.print_exc()
+            import traceback
+            traceback.print_exc()
         try:
             dialog.close()
         except Exception:
