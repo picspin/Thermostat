@@ -1,7 +1,13 @@
 import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QProgressDialog, QWidget
-from mvc.controllers.app_phase import commit, current_state, refuse
+from mvc.controllers.app_phase import (
+    DialogStillOpen,
+    commit,
+    current_state,
+    dismiss_dialog,
+    refuse,
+)
 from mvc.controllers.background_work import BackgroundCall
 from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.sequence_import import import_sequences
@@ -16,14 +22,6 @@ from mvc.models.registration import (
 )
 from datetime import datetime
 import csv
-
-class _DialogStillOpen(RuntimeError):
-    """This attempt already logged a close that left the dialog open.
-
-    The handler retries that close without logging it again.  The type,
-    not the message text, is what marks the retry.
-    """
-
 
 class ThermometryController:
     def __init__(self, model, view, registrar=None, registration_config=None):
@@ -314,7 +312,7 @@ class ThermometryController:
             import traceback
             # The dialog-still-open error was already traced by that close.
             # Any other failure is traced here, and its close is a first try.
-            retry = isinstance(exc, _DialogStillOpen)
+            retry = isinstance(exc, DialogStillOpen)
             if not retry:
                 traceback.print_exc()
             self._close_motion_dialog(log=not retry)
@@ -509,7 +507,7 @@ class ThermometryController:
         # close, keep it: assigning a new dialog would orphan it.
         self._close_motion_dialog(log=True)
         if getattr(self, "_motion_dialog", None) is not None:
-            raise _DialogStillOpen(
+            raise DialogStillOpen(
                 "Could not close the previous motion correction dialog"
             )
         parent = self.view if isinstance(self.view, QWidget) else None
@@ -558,25 +556,7 @@ class ThermometryController:
             self.view.update_status("Cancelling motion correction...")
 
     def _close_motion_dialog(self, log=True):
-        dialog = getattr(self, "_motion_dialog", None)
-        if dialog is None:
-            return
-        try:
-            dialog.blockSignals(True)
-        except Exception:
-            if log:
-                import traceback
-                traceback.print_exc(chain=False)
-        try:
-            dialog.close()
-        except Exception:
-            if log:
-                import traceback
-                traceback.print_exc(chain=False)
-            # Leave the reference so a later cancel or finish can try again.
-            # Dropping it here orphans an open dialog whose signals are blocked.
-            return
-        self._motion_dialog = None
+        return dismiss_dialog(self, "_motion_dialog", log=log)
 
     def _set_wait_cursor(self):
         if QApplication.instance() is None:

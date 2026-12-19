@@ -6,6 +6,7 @@ the side effect in that case; ignoring ``applied`` re-opens the hole where
 the phase and the work disagree.
 """
 
+import sys
 import traceback
 from dataclasses import dataclass
 
@@ -158,6 +159,65 @@ _ROLL_BACK_WHEN_REFRESH_FAILS = frozenset({
     Event.MOTION_STARTED,
     Event.CALC_STARTED,
 })
+
+
+class DialogStillOpen(RuntimeError):
+    """A close was already logged and the dialog is still open.
+
+    The handler retries with ``log=False``.  That retry does not print the
+    close failure again.  A ``blockSignals`` failure that did not happen on
+    the logged attempt is still printed.
+    """
+
+
+def dismiss_dialog(owner, attr, log=True):
+    """Close the dialog stored at ``owner.attr``.
+
+    True means the reference was cleared.  False means it is still open:
+    ``close()`` raised, or it returned False because the close was ignored.
+    A retry does not print that close failure again.  A ``blockSignals``
+    failure is printed the first time it happens for this dialog.
+    """
+    dialog = getattr(owner, attr, None)
+    if dialog is None:
+        return True
+    try:
+        dialog.blockSignals(True)
+    except Exception:
+        _log_dialog_fault(owner, dialog, "_dialog_block_logged", log)
+    try:
+        closed = dialog.close()
+    except Exception:
+        if log:
+            traceback.print_exc(chain=False)
+        return False
+    if closed is False:
+        _log_dialog_fault(
+            owner,
+            dialog,
+            "_dialog_refused_logged",
+            log,
+            message=f"{attr} close() returned False",
+        )
+        return False
+    setattr(owner, attr, None)
+    return True
+
+
+def _log_dialog_fault(owner, dialog, seen_attr, log, message=None):
+    """Print a fault once per dialog when ``log`` is false on a retry."""
+    seen = getattr(owner, seen_attr, None)
+    if seen is None:
+        seen = set()
+        setattr(owner, seen_attr, seen)
+    key = id(dialog)
+    if not log and key in seen:
+        return
+    if message is None:
+        traceback.print_exc(chain=False)
+    else:
+        print(message, file=sys.stderr)
+    seen.add(key)
 
 
 def refuse(view, action):

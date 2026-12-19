@@ -1228,7 +1228,16 @@ def test_motion_calculate_keeps_a_dialog_that_will_not_close(monkeypatch, capsys
     assert capsys.readouterr().err.count("Traceback") == 1
 
 
-def test_a_blocking_signal_failure_is_logged_once(capsys):
+def test_dialog_still_open_is_one_shared_class():
+    from mvc.controllers.app_phase import DialogStillOpen
+    import mvc.controllers.advanced_features_controller as features
+    import mvc.controllers.thermometry_controller as thermo
+
+    assert features.DialogStillOpen is DialogStillOpen
+    assert thermo.DialogStillOpen is DialogStillOpen
+
+
+def test_a_block_failure_and_a_close_failure_are_both_logged(capsys):
     view = _GateView()
     view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
     cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
@@ -1254,6 +1263,99 @@ def test_a_blocking_signal_failure_is_logged_once(capsys):
     assert "close failed" in err
     assert cinema.progress_dialog is sticky
     assert view.app_state.phase is Phase.LOADED
+
+
+def test_a_motion_block_failure_and_a_close_failure_are_both_logged(
+    monkeypatch, capsys
+):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _MustNotBuild:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("built a dialog that would orphan the open one")
+
+    class _Sticky:
+        def blockSignals(self, _blocked):
+            raise RuntimeError("block failed")
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _MustNotBuild)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    thermo._motion_dialog = _Sticky()
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    err = capsys.readouterr().err
+    assert err.count("Traceback") == 2
+    assert "block failed" in err
+    assert "close failed" in err
+    assert thermo._motion_dialog is not None
+    assert view.app_state.phase is Phase.LOADED
+
+
+def test_a_new_block_failure_on_the_retry_is_logged(capsys):
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+
+    class _Sticky:
+        def __init__(self):
+            self.blocks = 0
+
+        def blockSignals(self, _blocked):
+            self.blocks += 1
+            if self.blocks > 1:
+                raise RuntimeError("block failed on retry")
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    cinema.progress_dialog = _Sticky()
+    cinema.generate_cinema()
+    err = capsys.readouterr().err
+    assert "close failed" in err
+    assert "block failed on retry" in err
+    assert err.count("Traceback") == 2
+    assert cinema.progress_dialog is not None
+
+
+def test_a_close_that_returns_false_keeps_the_dialog(capsys):
+    view = _GateView()
+    view.app_state = AppState(phase=Phase.LOADED, images_ready=True)
+    cinema = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
+    cinema.view = view
+    cinema.registrar = None
+    cinema.registration_config = None
+    cinema._cinema_stop = None
+    cinema._cinema_job = _Job()
+
+    class _Ignored:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            return False
+
+    sticky = _Ignored()
+    cinema.progress_dialog = sticky
+    cinema.generate_cinema()
+    err = capsys.readouterr().err
+    assert err.count("close() returned False") == 1
+    assert cinema.progress_dialog is sticky
+    assert view.app_state.phase is Phase.LOADED
+    assert any("previous Cinema" in item for item in view.errors)
+    cinema._close_cinema_progress(log=False)
+    assert capsys.readouterr().err.count("close() returned False") == 0
+    assert cinema.progress_dialog is sticky
 
 
 def test_the_first_close_of_a_new_motion_dialog_is_logged(monkeypatch, capsys):
