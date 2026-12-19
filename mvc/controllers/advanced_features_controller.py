@@ -8,7 +8,13 @@ from PyQt5.QtWidgets import (
     QFileDialog, QProgressBar, QMessageBox, QWidget,
 )
 from PyQt5.QtCore import Qt, QTimer
-from mvc.controllers.app_phase import commit, current_state, refuse
+from mvc.controllers.app_phase import (
+    DialogStillOpen,
+    commit,
+    current_state,
+    dismiss_dialog,
+    refuse,
+)
 from mvc.controllers.background_work import BackgroundCall
 from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.registration import (
@@ -29,14 +35,6 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 import matplotlib.animation as animation
-
-class _DialogStillOpen(RuntimeError):
-    """This attempt already logged a close that left the dialog open.
-
-    The handler retries that close without logging it again.  The type,
-    not the message text, is what marks the retry.
-    """
-
 
 class AdvancedFeaturesController:
     """Controller for advanced features like Cinema and Thermostat."""
@@ -149,7 +147,7 @@ class AdvancedFeaturesController:
             # First try logs.  A retry in the handler below stays quiet.
             self._close_cinema_progress(log=True)
             if getattr(self, "progress_dialog", None) is not None:
-                raise _DialogStillOpen(
+                raise DialogStillOpen(
                     "Could not close the previous Cinema progress dialog"
                 )
             # Create progress dialog.  The sequence itself runs on a worker,
@@ -216,7 +214,7 @@ class AdvancedFeaturesController:
             import traceback
             # The dialog-still-open error was already traced by that close.
             # Any other failure is traced here, and its close is a first try.
-            retry = isinstance(e, _DialogStillOpen)
+            retry = isinstance(e, DialogStillOpen)
             if not retry:
                 traceback.print_exc()
             # An error before this call entered Cinema must not finish a
@@ -291,24 +289,7 @@ class AdvancedFeaturesController:
         self.view.show_error(f"Error generating cinema: {message}")
 
     def _close_cinema_progress(self, log=True):
-        dialog = getattr(self, "progress_dialog", None)
-        if dialog is None:
-            return
-        try:
-            dialog.blockSignals(True)
-        except Exception:
-            if log:
-                import traceback
-                traceback.print_exc(chain=False)
-        try:
-            dialog.close()
-        except Exception:
-            if log:
-                import traceback
-                traceback.print_exc(chain=False)
-            # Leave the reference so a later finish or failure can try again.
-            return
-        self.progress_dialog = None
+        return dismiss_dialog(self, "progress_dialog", log=log)
     
     def update_cinema_progress(self, current, total):
         """Update progress dialog."""
