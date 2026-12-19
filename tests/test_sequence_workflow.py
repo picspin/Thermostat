@@ -1358,6 +1358,74 @@ def test_a_close_that_returns_false_keeps_the_dialog(capsys):
     assert cinema.progress_dialog is sticky
 
 
+def test_a_motion_close_that_returns_false_keeps_the_dialog(monkeypatch, capsys):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _MustNotBuild:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("built a dialog that would orphan the open one")
+
+    class _Ignored:
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            return False
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _MustNotBuild)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    sticky = _Ignored()
+    thermo._motion_dialog = sticky
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    err = capsys.readouterr().err
+    assert err.count("_motion_dialog close() returned False") == 1
+    assert thermo._motion_dialog is sticky
+    assert view.app_state.phase is Phase.LOADED
+    assert any("previous motion" in item for item in view.errors)
+    thermo._close_motion_dialog(log=False)
+    assert capsys.readouterr().err.count("close() returned False") == 0
+    assert thermo._motion_dialog is sticky
+
+
+def test_a_motion_retry_logs_a_new_block_failure(monkeypatch, capsys):
+    import mvc.controllers.thermometry_controller as thermo_module
+    from mvc.models.registration import RegistrationConfig
+
+    class _MustNotBuild:
+        def __init__(self, *_args, **_kwargs):
+            raise AssertionError("built a dialog that would orphan the open one")
+
+    class _Sticky:
+        def __init__(self):
+            self.blocks = 0
+
+        def blockSignals(self, _blocked):
+            self.blocks += 1
+            if self.blocks > 1:
+                raise RuntimeError("block failed on retry")
+
+        def close(self):
+            raise RuntimeError("close failed")
+
+    _app()
+    monkeypatch.setattr(thermo_module, "QProgressDialog", _MustNotBuild)
+    view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+    thermo.registrar = _BlockingRegistrar()
+    thermo.registration_config = RegistrationConfig()
+    thermo._motion_dialog = _Sticky()
+    thermo.begin_calculate_temperature(37.0, False, False, True)
+    err = capsys.readouterr().err
+    assert "close failed" in err
+    assert "block failed on retry" in err
+    assert err.count("Traceback") == 2
+    assert thermo._motion_dialog is not None
+    assert view.app_state.phase is Phase.LOADED
+
+
 def test_the_first_close_of_a_new_motion_dialog_is_logged(monkeypatch, capsys):
     import mvc.controllers.thermometry_controller as thermo_module
     from mvc.models.registration import RegistrationConfig

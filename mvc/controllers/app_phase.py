@@ -176,7 +176,9 @@ def dismiss_dialog(owner, attr, log=True):
     True means the reference was cleared.  False means it is still open:
     ``close()`` raised, or it returned False because the close was ignored.
     A retry does not print that close failure again.  A ``blockSignals``
-    failure is printed the first time it happens for this dialog.
+    failure is printed the first time it happens for this dialog.  When
+    the dialog does close, its id is dropped, so a later dialog that
+    reuses the address is not treated as already logged.
     """
     dialog = getattr(owner, attr, None)
     if dialog is None:
@@ -201,6 +203,7 @@ def dismiss_dialog(owner, attr, log=True):
         )
         return False
     setattr(owner, attr, None)
+    _forget_dialog(owner, dialog)
     return True
 
 
@@ -218,6 +221,15 @@ def _log_dialog_fault(owner, dialog, seen_attr, log, message=None):
     else:
         print(message, file=sys.stderr)
     seen.add(key)
+
+
+def _forget_dialog(owner, dialog):
+    """Drop a closed dialog so a reused id is not treated as already logged."""
+    key = id(dialog)
+    for attr in ("_dialog_block_logged", "_dialog_refused_logged"):
+        seen = getattr(owner, attr, None)
+        if seen is not None:
+            seen.discard(key)
 
 
 def refuse(view, action):
