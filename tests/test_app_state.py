@@ -393,3 +393,26 @@ def test_cinema_can_start_from_an_idle_phase(phase):
     finished = _run(started, Event.CINEMA_FINISHED)
     assert Action.CALCULATE in enabled_actions(finished)
     assert is_sequence_busy(finished) is False
+
+
+def test_a_closed_dialog_drops_its_fault_id(capsys):
+    from mvc.controllers.app_phase import dismiss_dialog
+
+    class _BlockOnce:
+        def blockSignals(self, _blocked):
+            raise RuntimeError("block failed")
+
+        def close(self):
+            return None
+
+    owner = type("O", (), {})()
+    dialog = _BlockOnce()
+    owner.progress_dialog = dialog
+    assert dismiss_dialog(owner, "progress_dialog") is True
+    assert owner.progress_dialog is None
+    assert id(dialog) not in owner._dialog_block_logged
+    owner.progress_dialog = dialog
+    assert dismiss_dialog(owner, "progress_dialog", log=False) is True
+    # The same object is a new attempt.  Forgetting the id is what lets
+    # this log=False call print instead of treating the address as seen.
+    assert capsys.readouterr().err.count("Traceback") == 2
