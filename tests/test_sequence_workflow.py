@@ -1391,6 +1391,35 @@ def test_a_motion_close_that_returns_false_keeps_the_dialog(monkeypatch, capsys)
     assert thermo._motion_dialog is sticky
 
 
+def test_a_motion_dialog_that_later_closes_drops_its_refused_id(capsys):
+    _view, thermo = _phase_thermo(Phase.LOADED, images_ready=True)
+
+    class _ThenCloses:
+        def __init__(self):
+            self.closes = 0
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closes += 1
+            if self.closes == 2:
+                return None
+            return False
+
+    dialog = _ThenCloses()
+    thermo._motion_dialog = dialog
+    assert thermo._close_motion_dialog() is False
+    assert id(dialog) in thermo._dialog_refused_logged
+    assert thermo._close_motion_dialog() is True
+    assert thermo._motion_dialog is None
+    assert id(dialog) not in thermo._dialog_refused_logged
+    capsys.readouterr()
+    thermo._motion_dialog = dialog
+    assert thermo._close_motion_dialog(log=False) is False
+    assert capsys.readouterr().err.count("_motion_dialog close() returned False") == 1
+
+
 def test_a_motion_retry_logs_a_new_block_failure(monkeypatch, capsys):
     import mvc.controllers.thermometry_controller as thermo_module
     from mvc.models.registration import RegistrationConfig

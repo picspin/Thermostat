@@ -416,3 +416,35 @@ def test_a_closed_dialog_drops_its_fault_id(capsys):
     # The same object is a new attempt.  Forgetting the id is what lets
     # this log=False call print instead of treating the address as seen.
     assert capsys.readouterr().err.count("Traceback") == 2
+
+
+def test_a_dialog_that_later_closes_drops_its_refused_id(capsys):
+    from mvc.controllers.app_phase import dismiss_dialog
+
+    class _ThenCloses:
+        def __init__(self):
+            self.closes = 0
+
+        def blockSignals(self, _blocked):
+            return None
+
+        def close(self):
+            self.closes += 1
+            if self.closes == 2:
+                return None
+            return False
+
+    owner = type("O", (), {})()
+    dialog = _ThenCloses()
+    owner.progress_dialog = dialog
+    assert dismiss_dialog(owner, "progress_dialog") is False
+    assert id(dialog) in owner._dialog_refused_logged
+    capsys.readouterr()
+
+    assert dismiss_dialog(owner, "progress_dialog") is True
+    assert owner.progress_dialog is None
+    assert id(dialog) not in owner._dialog_refused_logged
+
+    owner.progress_dialog = dialog
+    assert dismiss_dialog(owner, "progress_dialog", log=False) is False
+    assert capsys.readouterr().err.count("close() returned False") == 1
