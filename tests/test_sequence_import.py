@@ -1002,6 +1002,33 @@ def test_a_later_echo_joins_the_nearer_dynamic(tmp_path):
     assert "early_real.dcm" in result.real_sources[0]
 
 
+def test_echoes_chain_across_more_than_one_second_from_the_first(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.90")
+    _real_imag_echo(folder, "e3", 3, 14.0, "100001.80")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 1
+    assert [item[0] for item in result.echo_stacks[0]] == [10.0, 12.0, 14.0]
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
+def test_a_leftover_echo_next_to_a_collapsed_group_is_noted(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "late", 3, 14.0, "100005")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" in notes
+
+
 def test_echoes_more_than_one_second_apart_stay_split_and_are_noted(tmp_path):
     folder = Path(tmp_path)
     _real_imag_echo(folder, "e1", 1, 10.0, "100000")

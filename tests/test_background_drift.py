@@ -11,7 +11,11 @@ from mvc.controllers.thermometry_controller import (
     drift_order_from_view,
     fat_reference_from_view,
 )
-from mvc.models.cinema_model import CinemaModel
+from mvc.models.cinema_model import (
+    CinemaModel,
+    _summarize_drift_notes,
+    drift_summary_timeout_ms,
+)
 from mvc.models.sequence_import import LoadedFrame, ScalarHeader
 from mvc.models.thermometry_model import (
     ThermometryModel,
@@ -213,7 +217,7 @@ def test_wrapped_reference_phase_is_not_fitted():
     )
 
     assert corrected is None
-    assert "wrapped" in note
+    assert "too close to ±π" in note
 
 
 def test_one_sided_reference_lowers_order_2():
@@ -390,3 +394,85 @@ def test_cinema_reports_a_frame_whose_drift_was_not_applied():
     assert "not applied on" in cinema.drift_summary
     assert "1/2" in cinema.drift_summary
     assert seen == [2, 0]
+
+
+def test_rejected_fat_fit_falls_back_to_the_tissue_band_when_drift_is_on():
+    shape = (32, 32)
+    x_norm, _y_norm = _coordinates(shape)
+    fat = _center(shape, 4)
+    frequency_hz = -3.5e-6 * 42.58e6 * 3.0
+    delta_te_s = 1.0 / (2.0 * np.pi * abs(frequency_hz))
+    expected = float(np.angle(np.exp(1j * 2.0 * np.pi * frequency_hz * delta_te_s)))
+    echo_phase = np.where(fat, expected, 0.0)
+    phase = np.where(fat, 2.9, 0.2 * x_norm)
+    model = _model_with_phase(phase)
+    model.baseline_echoes = [
+        (10.0, np.ones(shape), np.zeros(shape)),
+        (10.0 + delta_te_s * 1000.0, np.cos(echo_phase), np.sin(echo_phase)),
+    ]
+
+    assert model.calculate_temperature(
+        37.0,
+        apply_drift_correction=True,
+        apply_fat_reference=True,
+        drift_order=1,
+    )
+
+    border, _mode = drift_reference_mask(np.ones(shape, dtype=bool))
+    assert np.max(np.abs(model.phase_diff[border])) < 0.05
+    assert "not applied" in model.drift_note
+    assert "polynomial subtracted" in model.drift_note
+
+    fat_only = _model_with_phase(phase)
+    fat_only.baseline_echoes = model.baseline_echoes
+    assert fat_only.calculate_temperature(37.0, apply_fat_reference=True, drift_order=1)
+    assert "polynomial subtracted" not in fat_only.drift_note
+    assert np.max(np.abs(fat_only.phase_diff[border] - phase[border])) < 1e-6
+
+
+def test_dim_noise_does_not_reject_a_bright_reference():
+    shape = (32, 32)
+    phase = np.zeros(shape)
+    phase[:, 16:] = np.random.default_rng(1).normal(0.0, 0.6, size=(32, 16))
+    weights = np.ones(shape)
+    weights[:, :16] = 100.0
+    corrected, note = subtract_polynomial_drift(
+        phase, np.ones(shape, dtype=bool), order=1, weights=weights
+    )
+
+    assert corrected is not None
+    assert "residual" not in note
+
+
+def test_bright_noise_is_still_rejected():
+    shape = (32, 32)
+    phase = np.zeros(shape)
+    phase[:, :16] = np.random.default_rng(2).normal(0.0, 0.6, size=(32, 16))
+    weights = np.ones(shape)
+    weights[:, :16] = 100.0
+    corrected, note = subtract_polynomial_drift(
+        phase, np.ones(shape, dtype=bool), order=1, weights=weights
+    )
+
+    assert corrected is None
+    assert "residual" in note
+
+
+def test_cinema_summary_counts_only_frames_that_were_not_corrected():
+    fell_back = (
+        "Water–fat calibration was not applied: too close to ±π. "
+        "Background drift: order-1 polynomial subtracted on the outer high-signal band."
+    )
+    summary = _summarize_drift_notes([fell_back], 1)
+    assert "not applied on" not in summary
+    assert "polynomial subtracted" in summary
+
+    lowered = (
+        "Background drift: order-1 polynomial subtracted. "
+        "Order lowered from 2 to 1 because the reference does not cover both image axes."
+    )
+    quiet = "Background drift: order-1 polynomial subtracted on the outer high-signal band."
+    summary = _summarize_drift_notes([lowered, quiet], 2)
+    assert "lowered from 2 to 1 on 1/2" in summary
+    assert drift_summary_timeout_ms(summary) == 0
+    assert drift_summary_timeout_ms(quiet) == 5000

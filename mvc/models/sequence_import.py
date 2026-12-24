@@ -11,6 +11,7 @@ module still refuses a missing clock instead of inventing equal spacing.
 
 import os
 import re
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -391,10 +392,14 @@ def collapse_echo_pairs(pairs):
     """Collapse same-slice echoes into one temperature frame.
 
     A pair with no echo identity is never merged.  Clocks must match, or
-    differ by at most ``_ECHO_GROUP_TOLERANCE_S``, and the slice must match.
+    differ by at most ``_ECHO_GROUP_TOLERANCE_S`` from the nearest echo
+    already in the group, and the slice must match.  The window is not
+    measured from the first echo only, so 0 / 0.9 / 1.8 s still collapses.
     The same echo identity repeated in one group (the next dynamic, two
     slices that cannot be told apart, or a duplicate file) is not merged.
     The primary echo is the lowest EchoNumber, then the shortest TE.
+    Only groups still inside the time window are considered, so a long
+    single-echo series does not compare every frame with every earlier one.
 
     Returns ``(primaries, stacks, echo_times_ms, warnings)``.  ``stacks[i]``
     is None for a single-echo frame, or a list of ``(te_ms, real, imag)``
@@ -402,15 +407,25 @@ def collapse_echo_pairs(pairs):
     """
 
     groups = []
+    # Recent groups only, keyed by clock family and slice.  Pairs are
+    # already in time order, so a group whose latest echo is more than the
+    # tolerance behind the pair being considered cannot accept it.
+    open_groups = defaultdict(deque)
     for pair in pairs:
         identity = _echo_identity(pair)
         clock = _clock_seconds(pair)
         if identity is None or clock is None:
             groups.append([pair])
             continue
+        bucket = open_groups[(clock[0], pair.get("slice_key"))]
+        while bucket:
+            latest = _clock_seconds(bucket[0][-1])
+            if latest is not None and clock[1] - latest[1] <= _ECHO_GROUP_TOLERANCE_S:
+                break
+            bucket.popleft()
         best = None
         best_gap = None
-        for group in groups:
+        for group in bucket:
             gap = _echo_join_gap(group, pair, identity, clock)
             if gap is None:
                 continue
@@ -418,7 +433,9 @@ def collapse_echo_pairs(pairs):
                 best = group
                 best_gap = gap
         if best is None:
-            groups.append([pair])
+            created = [pair]
+            groups.append(created)
+            bucket.append(created)
         else:
             best.append(pair)
 
@@ -444,56 +461,76 @@ def collapse_echo_pairs(pairs):
 
 
 def _echo_join_gap(group, pair, identity, clock):
-    """Seconds from this group's first echo, or None when the pair cannot join.
+    """Seconds from the nearest member, or None when the pair cannot join.
 
     The closest group wins, so an echo is not attached to an older dynamic
-    that is still inside the one-second window.
+    that is still inside the one-second window.  Distance is to the nearest
+    echo already in the group, not only the first one.
     """
 
     if any(_echo_identity(member) == identity for member in group):
         return None
-    anchor = _clock_seconds(group[0])
-    if anchor is None or anchor[0] != clock[0]:
-        return None
     if pair.get("slice_key") != group[0].get("slice_key"):
         return None
-    gap = abs(clock[1] - anchor[1])
-    if gap > _ECHO_GROUP_TOLERANCE_S:
-        return None
-    return gap
+    best = None
+    for member in group:
+        anchor = _clock_seconds(member)
+        if anchor is None or anchor[0] != clock[0]:
+            continue
+        gap = abs(clock[1] - anchor[1])
+        if gap > _ECHO_GROUP_TOLERANCE_S:
+            continue
+        if best is None or gap < best:
+            best = gap
+    return best
 
 
 def _echo_gap_warnings(groups):
-    """Note echoes that stayed split because their clocks were too far apart."""
+    """Note echoes that stayed split because their clocks were too far apart.
 
-    solos = []
+    One leftover echo next to a group that did collapse is enough.  Two
+    leftovers with different echo numbers on the same slice are enough
+    even when nothing collapsed.  Same-echo frames are ordinary dynamics
+    and are not warned about.
+    """
+
+    by_slice = {}
     for group in groups:
-        if _group_is_multi_echo(group):
+        if not group:
             continue
-        for pair in group:
-            if _echo_identity(pair) is not None and _clock_seconds(pair) is not None:
-                solos.append(pair)
-    for left in range(len(solos)):
-        for right in range(left + 1, len(solos)):
-            first, second = solos[left], solos[right]
-            if first.get("slice_key") != second.get("slice_key"):
+        identity = _echo_identity(group[0])
+        clock = _clock_seconds(group[0])
+        if identity is None or clock is None:
+            continue
+        key = (clock[0], group[0].get("slice_key"))
+        by_slice.setdefault(key, []).append(
+            (_group_is_multi_echo(group), identity, clock[1])
+        )
+    for items in by_slice.values():
+        multi = any(item[0] for item in items)
+        solos = [item for item in items if not item[0]]
+        if multi and solos:
+            return [_echo_split_warning()]
+        identities = {item[1] for item in solos}
+        if len(identities) < 2:
+            continue
+        ordered = sorted(solos, key=lambda item: item[2])
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous[1] == current[1]:
                 continue
-            if _echo_identity(first) == _echo_identity(second):
-                continue
-            first_clock = _clock_seconds(first)
-            second_clock = _clock_seconds(second)
-            if first_clock[0] != second_clock[0]:
-                continue
-            if abs(first_clock[1] - second_clock[1]) <= _ECHO_GROUP_TOLERANCE_S:
-                continue
-            return [(
-                "echo",
-                "Multi-echo files were not combined: AcquisitionTime differs "
-                f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s on the same slice. "
-                "They stay separate Cinema frames, and water–fat calibration "
-                "stays off until the echoes share a time point.",
-            )]
+            if current[2] - previous[2] > _ECHO_GROUP_TOLERANCE_S:
+                return [_echo_split_warning()]
     return []
+
+
+def _echo_split_warning():
+    return (
+        "echo",
+        "Multi-echo files were not combined: AcquisitionTime differs "
+        f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s on the same slice. "
+        "They stay separate Cinema frames, and water–fat calibration "
+        "stays off until the echoes share a time point.",
+    )
 
 
 def _group_is_multi_echo(group):

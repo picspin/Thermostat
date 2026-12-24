@@ -175,8 +175,9 @@ def subtract_polynomial_drift(phase_diff, mask, order, weights=None):
     near_wrap = np.abs(np.abs(observed) - np.pi) < _WRAP_MARGIN_RAD
     if np.count_nonzero(near_wrap) >= max(3, int(0.02 * observed.size)):
         return None, (
-            "the reference phase is wrapped near ±π, so the polynomial "
-            "was not subtracted. Unwrap is not applied."
+            "the reference phase is too close to ±π to tell a wrapped "
+            "phase from a large drift, so the polynomial was not subtracted. "
+            "Unwrap is not applied."
         )
     order = requested
     span_x = float(np.ptp(x_ref)) if x_ref.size else 0.0
@@ -193,8 +194,12 @@ def subtract_polynomial_drift(phase_diff, mask, order, weights=None):
         sample_weight = np.clip(sample_weight, 0.0, None)
         positive = sample_weight > 0.0
         if np.count_nonzero(positive) >= _minimum_reference_pixels(order):
+            # Phase noise scales as 1/magnitude, so the least-squares row
+            # scale is the magnitude itself (weight ∝ magnitude²).  Dividing
+            # by the median keeps the basis condition number unchanged when
+            # every pixel is equally bright.
             sample_weight = sample_weight / np.median(sample_weight[positive])
-            weight_scale = np.sqrt(sample_weight)
+            weight_scale = sample_weight
     try:
         basis = np.column_stack(_polynomial_columns(x_ref, y_ref, order))
         fit_observed = observed
@@ -218,7 +223,13 @@ def subtract_polynomial_drift(phase_diff, mask, order, weights=None):
         for coefficient, column in zip(coefficients, full):
             surface = surface + coefficient * column
         residual = observed - surface[reference]
-        rms = float(np.sqrt(np.mean(residual ** 2)))
+        if weight_scale is None:
+            rms = float(np.sqrt(np.mean(residual ** 2)))
+        else:
+            # Same weights as the fit.  An unweighted RMS would reject a
+            # fit that correctly ignored the dim, noisy pixels.
+            weighted = weight_scale ** 2
+            rms = float(np.sqrt(np.sum(weighted * residual ** 2) / np.sum(weighted)))
     except Exception:
         return None, "the polynomial fit failed and was not subtracted."
     if not np.isfinite(rms) or rms > _MAX_FIT_RMS_RAD:
@@ -1024,21 +1035,29 @@ class ThermometryModel(QObject):
                 phase_diff, reference, order, weights=reference_weights
             )
             if corrected is None:
-                self.drift_note = (
+                fat_note = (
                     "Water–fat calibration was not applied: "
                     + (detail or "the fat reference was too small for the polynomial.")
                 )
-                return phase_diff
-            order_label = 1 if "lowered from 2 to 1" in detail else (
-                1 if int(order) == 1 else 2
-            )
-            self.drift_note = (
-                f"Fat internal reference: order-{order_label} polynomial "
-                "subtracted. The PRF formula was not changed."
-            )
-            if detail:
-                self.drift_note = self.drift_note + " " + detail
-            return corrected
+                # A rejected fat fit is not a temperature.  If drift
+                # correction is also on, the tissue reference is still tried.
+                # Fat alone keeps the original phase.
+                if not apply_drift_correction:
+                    self.drift_note = fat_note
+                    return phase_diff
+                reference = None
+            else:
+                if "lowered from 2 to 1" in detail:
+                    order_label = 1
+                else:
+                    order_label = 1 if int(order) == 1 else 2
+                self.drift_note = (
+                    f"Fat internal reference: order-{order_label} polynomial "
+                    "subtracted. The PRF formula was not changed."
+                )
+                if detail:
+                    self.drift_note = self.drift_note + " " + detail
+                return corrected
         if apply_fat_reference and not apply_drift_correction:
             self.drift_note = fat_note or (
                 "Water–fat calibration was not applied."

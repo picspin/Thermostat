@@ -11,21 +11,64 @@ import gc
 from mvc.models.registration import RegistrationConfig, SimpleITKRegistrar
 from mvc.models.thermometry_model import load_echo_stack
 
+def _frame_was_corrected(note):
+    """True when a polynomial was actually subtracted on that frame.
+
+    A fat attempt that failed and then fell back to the tissue reference
+    still says "not applied" for the fat step.  That frame counts as
+    corrected because the tissue polynomial was subtracted.
+    """
+
+    return "polynomial subtracted" in (note or "")
+
+
 def _summarize_drift_notes(notes, frame_count):
-    """One status line for a cinema run.  Failures name how many frames."""
+    """One status line for a cinema run.
+
+    Only frames that kept their original phase count as not applied.
+    Order changes and uniform-phase removals are counted across the run,
+    so an early warning is not dropped when the last frame is quiet.
+    A run that subtracted on every frame with no warning keeps the last
+    frame's note.  Options that were off produce no notes, and the
+    summary stays empty.
+    """
 
     if not notes or frame_count <= 0:
         return ""
-    refused = [
-        note for note in notes
-        if "not applied" in note or "not subtracted" in note
-    ]
-    if not refused:
-        return notes[-1]
-    return (
-        "Drift or water–fat calibration was not applied on "
-        f"{len(refused)}/{frame_count} frames. {refused[0]}"
+    refused = [note for note in notes if not _frame_was_corrected(note)]
+    lowered = sum("lowered from 2 to 1" in note for note in notes)
+    uniform = sum("uniform phase" in note for note in notes)
+    parts = []
+    if refused:
+        parts.append(
+            "Drift or water–fat calibration was not applied on "
+            f"{len(refused)}/{frame_count} frames. {refused[0]}"
+        )
+    if lowered:
+        parts.append(
+            f"Order lowered from 2 to 1 on {lowered}/{frame_count} frames."
+        )
+    if uniform:
+        parts.append(
+            "A uniform reference phase was removed on "
+            f"{uniform}/{frame_count} frames."
+        )
+    if parts:
+        return " ".join(parts)
+    return notes[-1]
+
+
+def drift_summary_timeout_ms(summary):
+    """0 keeps a refusal or a warning on screen.  A plain success uses 5 s."""
+
+    text = summary or ""
+    sticky = (
+        "not applied on" in text
+        or "not subtracted" in text
+        or "lowered from 2 to 1 on" in text
+        or "uniform reference phase" in text
     )
+    return 0 if sticky else 5000
 
 
 def _echo_stack_at(echo_stacks, index):
@@ -84,8 +127,10 @@ class CinemaModel(QObject):
         # Set for the run that produced temperature_sequence.  False means
         # the maps are consecutive-pair changes, not absolute temperature.
         self.motion_correction_applied = False
-        # Set when a run used drift or fat-reference correction.  Empty when
-        # those options were off or every frame applied them quietly.
+        # Empty when drift and fat reference were off.  A run that
+        # subtracted a polynomial on every frame keeps the last frame's
+        # note, plus counts if any frame lowered the order or removed a
+        # uniform phase.
         self.drift_summary = ""
         
     def calculate_temperature_sequence(self, real_files, imag_files, original_temperature=37.0, 

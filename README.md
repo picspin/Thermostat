@@ -85,7 +85,7 @@ MR热统计系统是一个用于磁共振成像（MRI）热图分析的Python应
 
 ### 计算温度图
 1. **Baseline Temperature (°C)** 默认是 37.0。
-2. 按需要勾选 **Apply Gaussian Filter**、**Apply B0 Correction**、**Apply Background Drift Correction**、**Apply Motion Correction**。漂移校正默认不勾，阶数是 **Drift polynomial order** 的 1 或 2（默认 2，参考区盖不住两个方向时会降到 1）。画了 ROI 时，ROI 当作加热区，不参与拟合；没画时用外圈高信号带。它不自动找水模。参考相位贴近 ±π 时不减，也不做解缠绕。**Water–fat separation (fat internal reference)** 只有读到多回波后才能勾，用脂肪体素做同一套漂移内参；单回波时是灰的。这不是 Dixon 水图，也不是 QSM。B0 图校正仍在漂移多项式之后。运动校正的部位用 **Body part:**，选项是 Abdomen、Head、Joint，默认 Abdomen。**Use coarse liver ROI** 默认不勾，而且只在腹部并同时勾选运动校正时才参与配准。
+2. 按需要勾选 **Apply Gaussian Filter**、**Apply B0 Correction**、**Apply Background Drift Correction**、**Apply Motion Correction**。漂移校正默认不勾，阶数是 **Drift polynomial order** 的 1 或 2（默认 2，参考区盖不住两个方向时会降到 1）。画了 ROI 时，ROI 当作加热区，不参与拟合；没画时用外圈高信号带。它不自动找水模。参考相位贴近 ±π 时不减（分不清是缠绕还是很大的真实漂移），拟合残差大于 0.35 rad 时也不减。不做解缠绕。**Water–fat separation (fat internal reference)** 只有读到多回波后才能勾，用脂肪体素做同一套漂移内参；单回波时是灰的。这不是 Dixon 水图，也不是 QSM。B0 图校正仍在漂移多项式之后。运动校正的部位用 **Body part:**，选项是 Abdomen、Head、Joint，默认 Abdomen。**Use coarse liver ROI** 默认不勾，而且只在腹部并同时勾选运动校正时才参与配准。
 3. 点 **Calculate Temperature Change**。配准在后台线程里跑，进度窗口不挡住主窗口，取消只丢掉还没应用的结果。
 
 ### ROI 分析

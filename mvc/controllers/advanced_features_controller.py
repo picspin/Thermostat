@@ -14,6 +14,7 @@ from mvc.controllers.thermometry_controller import (
     drift_order_from_view,
     fat_reference_from_view,
 )
+from mvc.models.cinema_model import drift_summary_timeout_ms
 from mvc.models.registration import (
     RegistrationConfig,
     body_part_from_view,
@@ -303,8 +304,9 @@ class AdvancedFeaturesController:
         self.view.temperature_sequence = temperature_sequence
         summary = getattr(self.cinema_model, "drift_summary", "") or ""
         if summary and hasattr(self.view, "update_status"):
-            sticky = "not applied" in summary or "not subtracted" in summary
-            self.view.update_status(summary, timeout_ms=0 if sticky else 5000)
+            self.view.update_status(
+                summary, timeout_ms=drift_summary_timeout_ms(summary)
+            )
         
         # Check if we have valid data
         if not temperature_sequence or all(t is None for t in temperature_sequence):
