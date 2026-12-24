@@ -312,10 +312,12 @@ class ThermometryView(QMainWindow):
         self.water_fat_checkbox.setToolTip(
             'Available only after a multi-echo series is read. '
             'Uses the fat chemical shift (−3.5 ppm) between echoes to '
-            'pick fat voxels, then subtracts a 1–2 order polynomial fit '
-            'on those voxels. Fat is the drift reference. This is not a '
-            'Dixon image and not a QSM temperature. Single-echo series '
-            'keep this disabled.'
+            'pick fat voxels, then subtracts a polynomial on those voxels. '
+            'A B0 offset of about 2.6 ppm can make water look like fat; '
+            'low-signal voxels are down-weighted, not removed. If the fat '
+            'is only on one side of the image, order 2 is lowered to 1. '
+            'This is not a Dixon image and not a QSM temperature. '
+            'Single-echo series keep this disabled.'
         )
         self.water_fat_checkbox.toggled.connect(self._update_drift_order_enabled)
         options_layout.addWidget(self.water_fat_checkbox)

@@ -230,6 +230,23 @@ def test_a_stale_registration_callback_does_not_overwrite_a_newer_job():
     assert controller.model.calc_kwargs is None
 
 
+class RaisingRegistrar:
+    def register_complex(self, **_kwargs):
+        raise RuntimeError("itk failed")
+
+
+def test_registration_error_still_forwards_drift_correction():
+    _app()
+    controller = _controller(RaisingRegistrar())
+
+    controller.begin_calculate_temperature(37.0, False, False, True, True)
+
+    assert _pump(lambda: controller.model.calc_kwargs is not None)
+    assert controller.model.calc_kwargs["apply_drift_correction"] is True
+    assert any("Proceeding without it" in item for item in controller.view.errors)
+    assert any("itk failed" in item for item in controller.view.errors)
+
+
 def test_begin_without_motion_correction_stays_synchronous():
     registrar = ImmediateRegistrar()
     controller = _controller(registrar)

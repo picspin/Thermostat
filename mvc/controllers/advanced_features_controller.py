@@ -301,6 +301,10 @@ class AdvancedFeaturesController:
         
         # Store the temperature sequence in the view for later use by thermostat
         self.view.temperature_sequence = temperature_sequence
+        summary = getattr(self.cinema_model, "drift_summary", "") or ""
+        if summary and hasattr(self.view, "update_status"):
+            sticky = "not applied" in summary or "not subtracted" in summary
+            self.view.update_status(summary, timeout_ms=0 if sticky else 5000)
         
         # Check if we have valid data
         if not temperature_sequence or all(t is None for t in temperature_sequence):

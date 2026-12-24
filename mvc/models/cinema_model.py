@@ -11,6 +11,23 @@ import gc
 from mvc.models.registration import RegistrationConfig, SimpleITKRegistrar
 from mvc.models.thermometry_model import load_echo_stack
 
+def _summarize_drift_notes(notes, frame_count):
+    """One status line for a cinema run.  Failures name how many frames."""
+
+    if not notes or frame_count <= 0:
+        return ""
+    refused = [
+        note for note in notes
+        if "not applied" in note or "not subtracted" in note
+    ]
+    if not refused:
+        return notes[-1]
+    return (
+        "Drift or water–fat calibration was not applied on "
+        f"{len(refused)}/{frame_count} frames. {refused[0]}"
+    )
+
+
 def _echo_stack_at(echo_stacks, index):
     if not echo_stacks or index is None or index < 0 or index >= len(echo_stacks):
         return None
@@ -67,6 +84,9 @@ class CinemaModel(QObject):
         # Set for the run that produced temperature_sequence.  False means
         # the maps are consecutive-pair changes, not absolute temperature.
         self.motion_correction_applied = False
+        # Set when a run used drift or fat-reference correction.  Empty when
+        # those options were off or every frame applied them quietly.
+        self.drift_summary = ""
         
     def calculate_temperature_sequence(self, real_files, imag_files, original_temperature=37.0, 
                                       apply_gaussian=False, apply_b0_correction=False,
@@ -114,6 +134,8 @@ class CinemaModel(QObject):
         # Consecutive-pair maps stay as they are; CEM43 must not treat them
         # as absolute temperature.  This flag does not change the warp.
         self.motion_correction_applied = bool(apply_motion_correction)
+        self.drift_summary = ""
+        drift_notes = []
         
         # Calculate total number of pairs
         total_pairs = len(real_files) - 1
@@ -216,6 +238,9 @@ class CinemaModel(QObject):
                 )
                 
                 if success and self.thermometry_model.temperature_map is not None:
+                    note = getattr(self.thermometry_model, "drift_note", "") or ""
+                    if note:
+                        drift_notes.append(note)
                     self._record_frame(self.thermometry_model.temperature_map)
                 else:
                     # If calculation fails, add None to maintain sequence
@@ -226,6 +251,9 @@ class CinemaModel(QObject):
                 self.error_occurred.emit(f"Error processing pair {i+1}: {str(e)}")
                 self._record_frame(None)
         
+        self.drift_summary = _summarize_drift_notes(
+            drift_notes, len(self.temperature_sequence)
+        )
         # Emit completion signal with the sequence
         self.calculation_complete.emit(self.temperature_sequence)
         return self.temperature_sequence

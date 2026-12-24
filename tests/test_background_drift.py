@@ -11,6 +11,8 @@ from mvc.controllers.thermometry_controller import (
     drift_order_from_view,
     fat_reference_from_view,
 )
+from mvc.models.cinema_model import CinemaModel
+from mvc.models.sequence_import import LoadedFrame, ScalarHeader
 from mvc.models.thermometry_model import (
     ThermometryModel,
     drift_reference_mask,
@@ -57,7 +59,8 @@ def test_order_1_removes_a_ramp_and_keeps_a_focal_shift():
         37.0, apply_drift_correction=True, drift_order=1
     )
 
-    border = drift_reference_mask(np.ones(shape, dtype=bool))
+    border, mode = drift_reference_mask(np.ones(shape, dtype=bool))
+    assert mode == "band"
     assert np.max(np.abs(model.phase_diff[border])) < 0.05
     assert np.mean(model.phase_diff[hotspot]) > 0.35
     assert "order-1" in model.drift_note
@@ -100,18 +103,19 @@ def test_order_2_removes_a_quadratic_ramp():
     shape = (32, 32)
     _x_norm, y_norm = _coordinates(shape)
     phase = 0.15 * y_norm ** 2
-    corrected = subtract_polynomial_drift(
+    corrected, note = subtract_polynomial_drift(
         phase, np.ones(shape, dtype=bool), order=2
     )
 
     assert corrected is not None
+    assert note == ""
     assert np.max(np.abs(corrected)) < 1e-6
 
 
 def test_fat_reference_removes_drift_and_keeps_the_water_hotspot():
     shape = (32, 32)
     x_norm, _y_norm = _coordinates(shape)
-    fat = drift_reference_mask(np.ones(shape, dtype=bool))
+    fat, _mode = drift_reference_mask(np.ones(shape, dtype=bool))
     hotspot = _center(shape, 2)
     assert not np.any(fat & hotspot)
     frequency_hz = -3.5e-6 * 42.58e6 * 3.0
@@ -198,3 +202,191 @@ def test_water_fat_checkbox_stays_off_until_multi_echo_is_read():
     assert view.echo_times_ms == [10.0, 12.0]
     assert fat_reference_from_view(view) is True
     assert drift_order_from_view(view) == 2
+
+
+def test_wrapped_reference_phase_is_not_fitted():
+    shape = (32, 32)
+    x_norm, _y_norm = _coordinates(shape)
+    phase = np.angle(np.exp(1j * 3.6 * x_norm))
+    corrected, note = subtract_polynomial_drift(
+        phase, np.ones(shape, dtype=bool), order=1
+    )
+
+    assert corrected is None
+    assert "wrapped" in note
+
+
+def test_one_sided_reference_lowers_order_2():
+    shape = (64, 64)
+    _x_norm, y_norm = _coordinates(shape)
+    phase = 0.1 * y_norm
+    reference = np.zeros(shape, dtype=bool)
+    reference[:, :8] = True
+
+    corrected, note = subtract_polynomial_drift(phase, reference, order=2)
+
+    assert corrected is not None
+    assert "lowered from 2 to 1" in note
+    assert np.max(np.abs(corrected[:, :8])) < 0.05
+
+
+def test_collinear_reference_is_refused():
+    shape = (40, 40)
+    x_norm, _y_norm = _coordinates(shape)
+    phase = 0.2 * x_norm
+    reference = np.zeros(shape, dtype=bool)
+    reference[20, :] = True
+
+    corrected, note = subtract_polynomial_drift(phase, reference, order=2)
+
+    assert corrected is None
+    assert "not subtracted" in note or "both image directions" in note
+
+
+def test_roi_shape_mismatch_uses_the_band_and_says_so():
+    shape = (32, 32)
+    x_norm, _y_norm = _coordinates(shape)
+    phase = 0.2 * x_norm
+    model = _model_with_phase(phase)
+
+    assert model.calculate_temperature(
+        37.0,
+        apply_drift_correction=True,
+        drift_order=1,
+        drift_exclude_mask=np.ones((10, 10), dtype=bool),
+    )
+
+    assert "did not match" in model.drift_note
+    assert "outside the drawn ROI" not in model.drift_note
+    border, _mode = drift_reference_mask(np.ones(shape, dtype=bool))
+    assert np.max(np.abs(model.phase_diff[border])) < 0.05
+
+
+def test_full_heating_roi_is_not_subtracted():
+    shape = (32, 32)
+    x_norm, _y_norm = _coordinates(shape)
+    phase = 0.2 * x_norm
+    model = _model_with_phase(phase)
+    heated = np.ones(shape, dtype=bool)
+
+    assert model.calculate_temperature(
+        37.0,
+        apply_drift_correction=True,
+        drift_order=1,
+        drift_exclude_mask=heated,
+    )
+
+    assert "not subtracted" in model.drift_note
+    assert np.max(np.abs(model.phase_diff - phase)) < 1e-6
+
+
+def test_echo_spacing_that_does_not_separate_fat_is_refused():
+    shape = (16, 16)
+    echoes = [
+        (10.0, np.ones(shape), np.zeros(shape)),
+        (10.001, np.ones(shape), np.zeros(shape)),
+    ]
+
+    mask, note = fat_reference_mask(echoes, 3.0, np.ones(shape, dtype=bool))
+
+    assert mask is None
+    assert "does not separate" in note
+
+
+def test_drift_still_runs_when_b0_correction_is_also_on():
+    shape = (32, 32)
+    x_norm, _y_norm = _coordinates(shape)
+    model = _model_with_phase(0.25 * x_norm)
+    model.dem_b0_map = np.zeros(shape)
+
+    assert model.calculate_temperature(
+        37.0,
+        apply_b0_correction=True,
+        apply_drift_correction=True,
+        drift_order=1,
+    )
+
+    border, _mode = drift_reference_mask(np.ones(shape, dtype=bool))
+    assert np.max(np.abs(model.phase_diff[border])) < 0.05
+    assert "order-1" in model.drift_note
+
+
+def test_uniform_reference_phase_is_called_out():
+    shape = (32, 32)
+    phase = np.full(shape, 0.5)
+    corrected, note = subtract_polynomial_drift(
+        phase, np.ones(shape, dtype=bool), order=1
+    )
+
+    assert corrected is not None
+    assert np.max(np.abs(corrected)) < 1e-6
+    assert "uniform phase" in note
+    assert "not kept" in note
+
+
+class _Signal:
+    def __init__(self):
+        self.payload = []
+
+    def emit(self, *args):
+        self.payload.append(args)
+
+
+def test_cinema_reports_a_frame_whose_drift_was_not_applied():
+    shape = (32, 32)
+    header = ScalarHeader(te=10.0, b0=3.0)
+    x_norm, _y_norm = _coordinates(shape)
+    wrapped = np.angle(np.exp(1j * 3.6 * x_norm))
+    real_frames = [
+        LoadedFrame(np.ones(shape), header, name="baseline"),
+        LoadedFrame(np.cos(wrapped), header, name="wrapped"),
+        LoadedFrame(np.cos(wrapped), header, name="wrapped-again"),
+    ]
+    imag_frames = [
+        LoadedFrame(np.zeros(shape), header, name="baseline-i"),
+        LoadedFrame(np.sin(wrapped), header, name="wrapped-i"),
+        LoadedFrame(np.sin(wrapped), header, name="wrapped-again-i"),
+    ]
+    # The second pair is told it has two echoes so the cinema path keeps them.
+    echo = (
+        10.0,
+        LoadedFrame(np.ones(shape), header, name="echo-real"),
+        LoadedFrame(np.zeros(shape), header, name="echo-imag"),
+    )
+    later = (
+        12.0,
+        LoadedFrame(np.ones(shape), header, name="echo2-real"),
+        LoadedFrame(np.full(shape, 0.2), header, name="echo2-imag"),
+    )
+    model = ThermometryModel()
+    seen = []
+    original = model.calculate_temperature
+
+    def _record(**kwargs):
+        ok = original(**kwargs)
+        echoes = model.baseline_echoes
+        seen.append(0 if not echoes else len(echoes))
+        return ok
+
+    model.calculate_temperature = _record
+    cinema = CinemaModel.__new__(CinemaModel)
+    cinema.thermometry_model = model
+    cinema.temperature_sequence = []
+    cinema.validity_sequence = []
+    cinema.error_occurred = _Signal()
+    cinema.calculation_progress = _Signal()
+    cinema.calculation_complete = _Signal()
+
+    sequence = cinema.calculate_temperature_sequence(
+        real_frames,
+        imag_frames,
+        37.0,
+        apply_drift_correction=True,
+        drift_order=1,
+        echo_stacks=[[echo, later], None, None],
+    )
+
+    assert sequence is not None and len(sequence) == 2
+    assert "not applied on" in cinema.drift_summary
+    assert "1/2" in cinema.drift_summary
+    assert seen == [2, 0]

@@ -973,3 +973,44 @@ def test_same_echo_at_two_times_is_not_collapsed(tmp_path):
     notes = " ".join(message for _, message in result.notes)
     assert "Single-echo" in notes
     assert "not available" in notes
+
+
+def test_echoes_stamped_within_one_second_collapse(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.05")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 1
+    assert result.echo_count == 2
+    assert [item[0] for item in result.echo_stacks[0]] == [10.0, 12.0]
+
+
+def test_a_later_echo_joins_the_nearer_dynamic(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "early", 1, 10.0, "100000")
+    _real_imag_echo(folder, "late", 1, 10.0, "100000.80")
+    _real_imag_echo(folder, "late_e2", 2, 12.0, "100000.85")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    stacks = [stack for stack in result.echo_stacks if stack]
+    assert len(stacks) == 1
+    assert "late_real.dcm" in stacks[0][0][1]
+    assert "early_real.dcm" in result.real_sources[0]
+
+
+def test_echoes_more_than_one_second_apart_stay_split_and_are_noted(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100002")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    assert result.echo_count == 1
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" in notes
+    assert "Single-echo" not in notes

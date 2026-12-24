@@ -242,12 +242,23 @@ def _annotate_echoes(result):
 
     if not result.real_sources and not result.imag_sources:
         return result
+    target = len(result.real_sources)
+    if len(result.echo_stacks) != target:
+        padded = list(result.echo_stacks[:target])
+        if len(padded) < target:
+            padded.extend([None] * (target - len(padded)))
+        result.echo_stacks = padded
     stacks = [stack for stack in result.echo_stacks if stack]
     if not stacks:
         result.echo_count = 1
-        result.notes.append(
-            ("echo", "Single-echo series. Water–fat calibration is not available.")
+        already = any(
+            kind == "echo" and "not combined" in message
+            for kind, message in result.notes
         )
+        if not already:
+            result.notes.append(
+                ("echo", "Single-echo series. Water–fat calibration is not available.")
+            )
         return result
     result.echo_count = max(len(stack) for stack in stacks)
     shown = ", ".join(f"{te:g}" for te in result.echo_times_ms) or "unknown"
@@ -333,47 +344,83 @@ def _pair_from_loaded(real_frame, imag_frame):
     }
 
 
+# Echoes of one excitation are sometimes stamped a few tens of milliseconds
+# apart.  Clocks within this window, with different echo numbers and the
+# same slice, are one time point.  A repeated echo number starts the next
+# dynamic even inside the window, so a fast series is not folded together.
+_ECHO_GROUP_TOLERANCE_S = 1.0
+
+
 def _sources_from_pairs(pairs):
     if not pairs:
-        return [], [], [], []
-    primaries, stacks, times = collapse_echo_pairs(pairs)
+        return [], [], [], [], []
+    primaries, stacks, times, warnings = collapse_echo_pairs(pairs)
     return (
         [pair["real"] for pair in primaries],
         [pair["imag"] for pair in primaries],
         stacks,
         times,
+        warnings,
     )
 
 
+def _echo_identity(pair):
+    identity = pair.get("echo_number")
+    if identity is None:
+        identity = pair.get("echo_time")
+    return identity
+
+
+def _clock_seconds(pair):
+    """``(group, seconds)`` or None when the file has no usable clock.
+
+    Group 2 is the missing-clock bucket.  Those files are never merged by
+    tolerance, because every undated file would otherwise look simultaneous.
+    """
+
+    key = pair.get("time_key")
+    if not isinstance(key, tuple) or len(key) < 2 or key[0] == 2:
+        return None
+    try:
+        return (key[0], float(key[1]))
+    except (TypeError, ValueError):
+        return None
+
+
 def collapse_echo_pairs(pairs):
-    """Collapse same-time, same-slice echoes into one temperature frame.
+    """Collapse same-slice echoes into one temperature frame.
 
-    A pair with no echo identity is never merged.  The same echo identity
-    repeated in one group (two slices that cannot be told apart, or a
-    duplicate file) is not merged either.  The primary echo is the lowest
-    EchoNumber, then the shortest TE.
+    A pair with no echo identity is never merged.  Clocks must match, or
+    differ by at most ``_ECHO_GROUP_TOLERANCE_S``, and the slice must match.
+    The same echo identity repeated in one group (the next dynamic, two
+    slices that cannot be told apart, or a duplicate file) is not merged.
+    The primary echo is the lowest EchoNumber, then the shortest TE.
 
-    Returns ``(primaries, stacks, echo_times_ms)``.  ``stacks[i]`` is None
-    for a single-echo frame, or a list of ``(te_ms, real, imag)`` including
-    the primary when that time point has several echoes.
+    Returns ``(primaries, stacks, echo_times_ms, warnings)``.  ``stacks[i]``
+    is None for a single-echo frame, or a list of ``(te_ms, real, imag)``
+    including the primary when that time point has several echoes.
     """
 
     groups = []
-    index = {}
     for pair in pairs:
-        identity = pair.get("echo_number")
-        if identity is None:
-            identity = pair.get("echo_time")
-        if identity is None:
+        identity = _echo_identity(pair)
+        clock = _clock_seconds(pair)
+        if identity is None or clock is None:
             groups.append([pair])
             continue
-        key = (pair.get("time_key"), pair.get("slice_key"))
-        slot = index.get(key)
-        if slot is None:
-            index[key] = len(groups)
+        best = None
+        best_gap = None
+        for group in groups:
+            gap = _echo_join_gap(group, pair, identity, clock)
+            if gap is None:
+                continue
+            if best is None or gap < best_gap:
+                best = group
+                best_gap = gap
+        if best is None:
             groups.append([pair])
         else:
-            groups[slot].append(pair)
+            best.append(pair)
 
     primaries = []
     stacks = []
@@ -393,7 +440,60 @@ def collapse_echo_pairs(pairs):
             if te is not None and te not in times:
                 times.append(te)
         stacks.append(stack)
-    return primaries, stacks, times
+    return primaries, stacks, times, _echo_gap_warnings(groups)
+
+
+def _echo_join_gap(group, pair, identity, clock):
+    """Seconds from this group's first echo, or None when the pair cannot join.
+
+    The closest group wins, so an echo is not attached to an older dynamic
+    that is still inside the one-second window.
+    """
+
+    if any(_echo_identity(member) == identity for member in group):
+        return None
+    anchor = _clock_seconds(group[0])
+    if anchor is None or anchor[0] != clock[0]:
+        return None
+    if pair.get("slice_key") != group[0].get("slice_key"):
+        return None
+    gap = abs(clock[1] - anchor[1])
+    if gap > _ECHO_GROUP_TOLERANCE_S:
+        return None
+    return gap
+
+
+def _echo_gap_warnings(groups):
+    """Note echoes that stayed split because their clocks were too far apart."""
+
+    solos = []
+    for group in groups:
+        if _group_is_multi_echo(group):
+            continue
+        for pair in group:
+            if _echo_identity(pair) is not None and _clock_seconds(pair) is not None:
+                solos.append(pair)
+    for left in range(len(solos)):
+        for right in range(left + 1, len(solos)):
+            first, second = solos[left], solos[right]
+            if first.get("slice_key") != second.get("slice_key"):
+                continue
+            if _echo_identity(first) == _echo_identity(second):
+                continue
+            first_clock = _clock_seconds(first)
+            second_clock = _clock_seconds(second)
+            if first_clock[0] != second_clock[0]:
+                continue
+            if abs(first_clock[1] - second_clock[1]) <= _ECHO_GROUP_TOLERANCE_S:
+                continue
+            return [(
+                "echo",
+                "Multi-echo files were not combined: AcquisitionTime differs "
+                f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s on the same slice. "
+                "They stay separate Cinema frames, and water–fat calibration "
+                "stays off until the echoes share a time point.",
+            )]
+    return []
 
 
 def _group_is_multi_echo(group):
@@ -796,11 +896,13 @@ def _dicom_sources(items):
                 _pair_from_items(reals_sorted[index], imags_sorted[index])
                 for index in range(len(reals_sorted))
             ]
-            real_sources, imag_sources, stacks, times = _sources_from_pairs(pairs)
+            real_sources, imag_sources, stacks, times, warnings = _sources_from_pairs(pairs)
+            notes.extend(warnings)
         else:
             real_sources = [item.path for item in reals_sorted]
             imag_sources = [item.path for item in imags_sorted]
-            stacks, times = [], []
+            stacks = [None] * len(real_sources)
+            times = []
         return real_sources, imag_sources, problems, notes, family, stacks, times
     if phase_balanced or mags or phases:
         if reals or imags:
@@ -819,9 +921,11 @@ def _dicom_sources(items):
                 _pair_from_loaded(real_sources[index], imag_sources[index])
                 for index in range(len(real_sources))
             ]
-            real_sources, imag_sources, stacks, times = _sources_from_pairs(pairs)
+            real_sources, imag_sources, stacks, times, warnings = _sources_from_pairs(pairs)
+            notes.extend(warnings)
         else:
-            stacks, times = [], []
+            stacks = [None] * len(real_sources)
+            times = []
         return (
             real_sources,
             imag_sources,
