@@ -1029,6 +1029,33 @@ def test_a_leftover_echo_next_to_a_collapsed_group_is_noted(tmp_path):
     assert "not combined" in notes
 
 
+def test_later_single_echo_dynamics_are_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    for index, clock in enumerate(("100100", "100200", "100300")):
+        _real_imag_echo(folder, f"dyn{index}", 1, 10.0, clock)
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 4
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
+def test_a_far_extra_echo_is_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "much_later", 3, 14.0, "100300")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
 def test_echoes_more_than_one_second_apart_stay_split_and_are_noted(tmp_path):
     folder = Path(tmp_path)
     _real_imag_echo(folder, "e1", 1, 10.0, "100000")

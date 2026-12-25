@@ -350,6 +350,10 @@ def _pair_from_loaded(real_frame, imag_frame):
 # same slice, are one time point.  A repeated echo number starts the next
 # dynamic even inside the window, so a fast series is not folded together.
 _ECHO_GROUP_TOLERANCE_S = 1.0
+# A different echo number this close to a group that did collapse is a
+# near miss and is logged.  A later dynamic of an echo number already in
+# that group is a normal time point, even minutes later, and is not.
+_ECHO_ORPHAN_WARN_S = 10.0
 
 
 def _sources_from_pairs(pairs):
@@ -488,39 +492,68 @@ def _echo_join_gap(group, pair, identity, clock):
 def _echo_gap_warnings(groups):
     """Note echoes that stayed split because their clocks were too far apart.
 
-    One leftover echo next to a group that did collapse is enough.  Two
-    leftovers with different echo numbers on the same slice are enough
-    even when nothing collapsed.  Same-echo frames are ordinary dynamics
-    and are not warned about.
+    Two leftovers with different echo numbers on the same slice are enough
+    when nothing collapsed.  Next to a group that did collapse, only a
+    different echo number within ``_ECHO_ORPHAN_WARN_S`` is a near miss.
+    A later dynamic that repeats an echo number already in that group is
+    an ordinary time point and is not warned about.
     """
 
     by_slice = {}
     for group in groups:
         if not group:
             continue
-        identity = _echo_identity(group[0])
-        clock = _clock_seconds(group[0])
-        if identity is None or clock is None:
+        identities = []
+        times = []
+        clock_group = None
+        for pair in group:
+            identity = _echo_identity(pair)
+            clock = _clock_seconds(pair)
+            if identity is None or clock is None:
+                continue
+            identities.append(identity)
+            times.append(clock[1])
+            clock_group = clock[0]
+        if not identities:
             continue
-        key = (clock[0], group[0].get("slice_key"))
+        key = (clock_group, group[0].get("slice_key"))
         by_slice.setdefault(key, []).append(
-            (_group_is_multi_echo(group), identity, clock[1])
+            (
+                _group_is_multi_echo(group),
+                set(identities),
+                min(times),
+                max(times),
+            )
         )
     for items in by_slice.values():
-        multi = any(item[0] for item in items)
+        multis = [item for item in items if item[0]]
         solos = [item for item in items if not item[0]]
-        if multi and solos:
-            return [_echo_split_warning()]
-        identities = {item[1] for item in solos}
-        if len(identities) < 2:
+        for _is_multi, multi_ids, start, end in multis:
+            for _solo, solo_ids, solo_start, solo_end in solos:
+                if solo_ids <= multi_ids:
+                    continue
+                gap = _gap_between_spans(start, end, solo_start, solo_end)
+                if gap <= _ECHO_ORPHAN_WARN_S:
+                    return [_echo_split_warning()]
+        if len({next(iter(item[1])) for item in solos}) < 2:
             continue
         ordered = sorted(solos, key=lambda item: item[2])
         for previous, current in zip(ordered, ordered[1:]):
             if previous[1] == current[1]:
                 continue
-            if current[2] - previous[2] > _ECHO_GROUP_TOLERANCE_S:
+            if current[2] - previous[3] > _ECHO_GROUP_TOLERANCE_S:
                 return [_echo_split_warning()]
     return []
+
+
+def _gap_between_spans(start, end, other_start, other_end):
+    """Seconds between two time spans.  Zero when they overlap."""
+
+    if other_end < start:
+        return start - other_end
+    if other_start > end:
+        return other_start - end
+    return 0.0
 
 
 def _echo_split_warning():
