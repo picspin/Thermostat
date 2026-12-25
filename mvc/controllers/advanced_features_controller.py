@@ -30,6 +30,7 @@ from mvc.models.thermal_dose import (
     ThermalDoseError,
     calculate_cinema_cem43,
 )
+from mvc.views.log_level import LogLevel
 from mvc.views.thermal_dose_dialog import create_thermal_dose_dialog, roi_mask_from_points
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -550,6 +551,7 @@ class AdvancedFeaturesController:
         self.view.update_status(
             f"CEM43 calculated from AcquisitionTime. {self._dose_status(result)}",
             timeout_ms=0,
+            level=LogLevel.INFO,
         )
         try:
             dialog = create_thermal_dose_dialog(
@@ -608,7 +610,7 @@ class AdvancedFeaturesController:
         A real window gets a modal warning so the cinema player cannot cover
         it.  Tests that use a plain fake view only record the message.
         """
-        self.view.update_status(message, timeout_ms=0)
+        self.view.update_status(message, timeout_ms=0, level=LogLevel.WARNING)
         if isinstance(self.view, QWidget):
             QMessageBox.warning(self.view, "CEM43 thermal dose", message)
             return

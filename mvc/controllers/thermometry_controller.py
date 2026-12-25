@@ -11,6 +11,7 @@ from mvc.controllers.app_phase import (
 from mvc.controllers.background_work import BackgroundCall
 from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.sequence_import import import_sequences
+from mvc.views.log_level import LogLevel
 from mvc.models.registration import (
     SimpleITKRegistrar,
     body_part_from_view,
@@ -85,7 +86,10 @@ class ThermometryController:
         """Handle loading the 1st real DICOM file."""
         success = self.model.load_real1_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 1st real DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 1st real DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 1st real DICOM file")
@@ -95,7 +99,10 @@ class ThermometryController:
         """Handle loading the 1st imaginary DICOM file."""
         success = self.model.load_imag1_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 1st imaginary DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 1st imaginary DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 1st imaginary DICOM file")
@@ -105,7 +112,10 @@ class ThermometryController:
         """Handle loading the 2nd real DICOM file."""
         success = self.model.load_real2_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 2nd real DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 2nd real DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 2nd real DICOM file")
@@ -115,7 +125,10 @@ class ThermometryController:
         """Handle loading the 2nd imaginary DICOM file."""
         success = self.model.load_imag2_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 2nd imaginary DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 2nd imaginary DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 2nd imaginary DICOM file")
@@ -132,7 +145,10 @@ class ThermometryController:
             return
         success = self.model.load_b0_map(file_path)
         if success:
-            self.view.update_status(f"Loaded B0 map from: {file_path}")
+            self.view.update_status(
+                f"Loaded B0 map from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load B0 map DICOM file")
@@ -390,6 +406,7 @@ class ThermometryController:
                 self.view.update_status(
                     "Temperature calculation complete. " + warning,
                     timeout_ms=0,
+                    level=LogLevel.WARNING,
                 )
             else:
                 self.view.update_status("Temperature calculation complete")
@@ -463,7 +480,8 @@ class ThermometryController:
             self.view.show_error(f"Error in motion correction: {result.message}")
             return False
         self.model.registration_result = result
-        self.view.update_status(self._registration_status(result))
+        level = LogLevel.WARNING if result.status == "warning" else None
+        self.view.update_status(self._registration_status(result), level=level)
         return True
 
     def _ensure_motion_job(self):
@@ -788,18 +806,28 @@ class ThermometryController:
         if result.problems:
             self.view.show_error("Could not identify image type:\n" + "\n".join(result.problems))
         if result.missing:
-            self.view.update_status("Not found: " + ", ".join(result.missing))
+            self.view.update_status(
+                "Not found: " + ", ".join(result.missing),
+                level=LogLevel.WARNING,
+            )
         if result.skipped:
             self.view.update_status(
-                "Skipped unreadable: " + ", ".join(result.skipped)
+                "Skipped unreadable: " + ", ".join(result.skipped),
+                level=LogLevel.WARNING,
             )
         for kind, message in result.notes:
             if kind == "family":
-                self.view.update_status("Loaded data type: " + message)
+                self.view.update_status(
+                    "Loaded data type: " + message,
+                    level=LogLevel.INFO,
+                )
             elif kind == "baseline":
-                self.view.update_status(message)
+                self.view.update_status(message, level=LogLevel.WARNING)
             else:
-                self.view.update_status("Skipped: " + message)
+                self.view.update_status(
+                    "Skipped: " + message,
+                    level=LogLevel.WARNING,
+                )
         if (
             not result.real_sources
             and not result.imag_sources
@@ -831,7 +859,7 @@ class ThermometryController:
                 imag_count,
                 len(result.b0_paths),
                 family=result.family,
-            ))
+            ), level=LogLevel.INFO)
             return
 
         real_count = len(self.view.all_real_files)
@@ -847,7 +875,7 @@ class ThermometryController:
             cinema=True,
             family=result.family,
         )
-        self.view.update_status(stored)
+        self.view.update_status(stored, level=LogLevel.INFO)
 
     def _apply_two_frame(self):
         """Point the two-frame buffers at the imported first frames.
@@ -903,7 +931,8 @@ class ThermometryController:
             self.view.update_status(
                 "Two-frame temperature is incomplete (missing: "
                 + ", ".join(missing)
-                + "). Previous frames were cleared."
+                + "). Previous frames were cleared.",
+                level=LogLevel.WARNING,
             )
 
     def _load_or_clear(self, loader, source, attr):

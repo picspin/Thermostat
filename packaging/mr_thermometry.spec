@@ -22,7 +22,10 @@ a = Analysis(
     [str(_root / "run.py")],
     pathex=[],
     binaries=[],
-    datas=[(str(_root / "icon.png"), ".")],
+    datas=[
+        (str(_root / "icon.png"), "."),
+        (str(_root / "mvc" / "views" / "thermometry.qss"), "."),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

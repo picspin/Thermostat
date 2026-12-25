@@ -27,7 +27,7 @@ class _View:
         self.baseline_imag_files = []
         self.header = ""
 
-    def update_status(self, message, timeout_ms=5000):
+    def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
 
     def show_error(self, message):

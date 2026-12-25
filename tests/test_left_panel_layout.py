@@ -1,10 +1,11 @@
-"""Left control column scrolls instead of squashing window-level controls.
+"""Left column scrolls; window level sits above the image.
 
 Uses the offscreen Qt platform from conftest.py. No visible display server.
 """
 
 from PyQt5.QtWidgets import (
     QApplication,
+    QAction,
     QGroupBox,
     QLabel,
     QPushButton,
@@ -12,7 +13,8 @@ from PyQt5.QtWidgets import (
     QSplitter,
 )
 
-from mvc.views.thermometry_view import ThermometryView
+from mvc.views.log_level import LogLevel
+from mvc.views.thermometry_view import FolderSelectionDialog, ThermometryView
 
 
 if QApplication.instance() is None:
@@ -102,6 +104,12 @@ def _assert_visible_without_scrolling(view, scroll, controls):
         _assert_fully_in_viewport(widget, viewport)
 
 
+def _titled(view, title):
+    groups = [group for group in view.findChildren(QGroupBox) if group.title() == title]
+    assert len(groups) == 1, title
+    return groups[0]
+
+
 def test_left_panel_scroll_keeps_window_controls_visible():
     view = ThermometryView()
     try:
@@ -135,41 +143,49 @@ def test_left_panel_scroll_keeps_window_controls_visible():
         assert window_group is not None and window_group.title() == "Window"
         assert _nearest_group(view.window_width_input) is window_group
         assert _nearest_group(view.auto_window_button) is window_group
+        assert not scroll.widget().isAncestorOf(window_group)
 
-        options_groups = [
-            group
-            for group in view.findChildren(QGroupBox)
-            if group.title() == "Processing Options"
-        ]
-        assert len(options_groups) == 1
-        options_group = options_groups[0]
-        for widget in controls:
-            assert not options_group.isAncestorOf(widget)
-        assert options_group.isAncestorOf(view.original_temp_input)
+        load_group = _titled(view, "1 Load")
+        process_group = _titled(view, "2 Process")
+        results_group = _titled(view, "3 Results")
+        for gone in ("Two-frame temperature", "Processing Options", "Sequence", "Actions"):
+            assert _titled_count(view, gone) == 0
+        load_top, _, _, _ = _box_in(load_group, view.left_panel)
+        process_top, _, _, _ = _box_in(process_group, view.left_panel)
+        results_top, _, _, _ = _box_in(results_group, view.left_panel)
+        assert load_top < process_top < results_top
+        assert load_group.isAncestorOf(view.load_baseline_button)
+        assert load_group.isAncestorOf(view.load_sequence_button)
+        assert load_group.isAncestorOf(view.load_b0_button)
+        assert process_group.isAncestorOf(view.original_temp_input)
+        assert process_group.isAncestorOf(view.calc_button)
+        assert process_group.isAncestorOf(view.cinema_button)
+        assert process_group.isAncestorOf(view.registration_site_combo)
+        assert results_group.isAncestorOf(view.thermostat_button)
+        assert results_group.isAncestorOf(view.save_button)
+        assert results_group.isAncestorOf(view.clear_button)
+        assert view.registration_site_combo.currentText() == "Abdomen"
+        hint = load_group.findChild(QLabel, "loadHint")
+        assert hint is not None
+        assert "first frame" in hint.text()
+        assert "Cinema" in hint.text()
 
-        two_frame_groups = [
-            group
-            for group in view.findChildren(QGroupBox)
-            if group.title() == "Two-frame temperature"
-        ]
-        assert len(two_frame_groups) == 1
-        two_top, _, _, _ = _box_in(two_frame_groups[0], view.left_panel)
-        window_top, _, _, _ = _box_in(window_group, view.left_panel)
-        options_top, _, _, _ = _box_in(options_group, view.left_panel)
-        assert two_top < window_top < options_top
+        right = view.canvas.parentWidget()
+        toolbar_bottom = _box_in(view.toolbar, right)[1]
+        window_top, window_bottom, _, _ = _box_in(window_group, right)
+        canvas_top, _, _, _ = _box_in(view.canvas, right)
+        assert toolbar_bottom <= window_top + _SLACK
+        assert window_bottom <= canvas_top + _SLACK
 
         paired_buddies = set()
         for label in window_group.findChildren(QLabel):
             buddy = label.buddy()
             if buddy is None:
                 continue
-            label_top, label_bottom, label_left, label_right = _box_in(
-                label, window_group
-            )
-            spin_top, _, spin_left, spin_right = _box_in(buddy, window_group)
-            assert label_bottom <= spin_top + _SLACK
-            assert label_left < spin_right and spin_left < label_right
-            assert label_top < spin_top
+            label_top, label_bottom, _, label_right = _box_in(label, window_group)
+            spin_top, spin_bottom, spin_left, _ = _box_in(buddy, window_group)
+            assert label_right <= spin_left + _SLACK
+            assert label_top < spin_bottom and spin_top < label_bottom
             paired_buddies.add(buddy)
         assert view.window_center_input in paired_buddies
         assert view.window_width_input in paired_buddies
@@ -178,15 +194,11 @@ def test_left_panel_scroll_keeps_window_controls_visible():
         assert button_bottom <= window_group.height() + _SLACK
         assert view.auto_window_button.height() >= 20
 
-        _assert_visible_without_scrolling(view, scroll, controls)
-
-        _show(view, 1280, 800)
-        _assert_visible_without_scrolling(view, scroll, controls)
-
         _show(view, 1200, 480)
         for widget in controls:
             assert widget.isEnabled()
             assert widget.height() >= 20
+            assert not scroll.widget().isAncestorOf(widget)
         viewport = scroll.viewport()
         content_height = max(
             view.left_panel.minimumHeight(),
@@ -194,13 +206,11 @@ def test_left_panel_scroll_keeps_window_controls_visible():
         )
         if content_height > viewport.height() + _SLACK:
             assert scroll.verticalScrollBar().maximum() > 0
-        # A scrollbar range is not enough: scrolling to the Window group
-        # must actually put the three controls in the viewport.
-        assert _scroll_into_view(scroll, window_group) > 0
-        for widget in controls:
-            assert widget.isEnabled()
-            assert widget.height() >= 20
-            _assert_fully_in_viewport(widget, scroll.viewport())
+            assert _scroll_into_view(scroll, results_group) > 0
+            _assert_fully_in_viewport(view.clear_button, scroll.viewport())
+        window_top, window_bottom, _, _ = _box_in(window_group, right)
+        canvas_top, _, _, _ = _box_in(view.canvas, right)
+        assert window_bottom <= canvas_top + _SLACK
 
         button_text = [button.text() for button in view.findChildren(QPushButton)]
         assert "Load Baseline Sequence" in button_text
@@ -226,6 +236,110 @@ def test_left_panel_scroll_keeps_window_controls_visible():
             widget = getattr(view, name)
             assert widget is not None
             assert scroll.widget().isAncestorOf(widget)
+
+        assert scroll.horizontalScrollBar().maximum() == 0
+        assert not any("Xiaolei" in label.text() for label in view.findChildren(QLabel))
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def _titled_count(view, title):
+    return sum(1 for group in view.findChildren(QGroupBox) if group.title() == title)
+
+
+def test_log_uses_level_not_keywords():
+    view = ThermometryView()
+    try:
+        _show(view, 1200, 800)
+        view.update_status("Loaded file sorted by time. Warning Found")
+        assert view.log_area.isVisible() is False
+        assert "Loaded file" not in view.log_area.toPlainText()
+
+        view.update_status("baseline kept", level=LogLevel.INFO)
+        assert view.log_area.isVisible()
+        text = view.log_area.toPlainText()
+        assert "INFO: baseline kept" in text
+        assert "Loaded file" not in text
+
+        view.update_status("trace only", level=LogLevel.DEBUG)
+        assert "trace only" not in view.log_area.toPlainText()
+        view.log_level_combo.setCurrentIndex(0)
+        assert view.log_level_combo.currentData() == LogLevel.DEBUG
+        shown = view.log_area.toPlainText()
+        assert "DEBUG: trace only" in shown
+        assert "INFO: baseline kept" in shown
+
+        view.log_level_combo.setCurrentIndex(2)
+        warning_only = view.log_area.toPlainText()
+        assert "baseline kept" not in warning_only
+        view.update_status("registration weak", level=LogLevel.WARNING)
+        assert "WARNING: registration weak" in view.log_area.toPlainText()
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_import_dialog_hint_is_one_line_with_a_tooltip():
+    dialog = FolderSelectionDialog()
+    try:
+        hints = [label for label in dialog.findChildren(QLabel) if label.objectName() == "dialogHint"]
+        assert len(hints) == 1
+        hint = hints[0]
+        assert "\n" not in hint.text()
+        assert hint.toolTip()
+        assert "Add Folder" in hint.toolTip()
+        assert ".dcm" in hint.toolTip()
+        assert "recursively" in hint.toolTip()
+        for label in dialog.findChildren(QLabel):
+            assert "0066cc" not in label.styleSheet()
+            assert "font-weight" not in label.styleSheet()
+        numbered = [
+            label.text()
+            for label in dialog.findChildren(QLabel)
+            if label.text().startswith(("1.", "2.", "3.", "4."))
+        ]
+        assert numbered == []
+    finally:
+        dialog.close()
+        _QT_APP.processEvents()
+
+
+def test_about_holds_the_author_and_load_menu_is_not_duplicated(monkeypatch):
+    shown = {}
+
+    def about(_parent, title, text):
+        shown["title"] = title
+        shown["text"] = text
+
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.QMessageBox.about",
+        about,
+    )
+    view = ThermometryView()
+    try:
+        view.show_about()
+        assert shown["title"] == "About MR Thermometry"
+        assert "Xiaolei Zhu" in shown["text"]
+        assert "zxl1412@gmail.com" in shown["text"]
+        assert "Not a treatment endpoint." in shown["text"]
+        assert not any("Xiaolei" in label.text() for label in view.findChildren(QLabel))
+
+        titles = []
+        for action in view.menuBar().actions():
+            menu = action.menu()
+            if menu is not None:
+                titles.append(menu.title().replace("&", ""))
+        assert "Batch" not in titles
+        assert "Help" in titles
+        action_text = [action.text() for action in view.findChildren(QAction)]
+        assert action_text.count("Load Baseline Sequence") == 1
+        assert action_text.count("Load Sequence") == 1
+        assert action_text.count("Cinema") == 1
+        assert action_text.count("Thermostat") == 1
+        sheet = view.styleSheet()
+        assert "font-size: 10pt" in sheet
+        assert "#0066cc" not in sheet
     finally:
         view.close()
         _QT_APP.processEvents()

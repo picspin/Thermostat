@@ -36,7 +36,7 @@ class _StatusView:
         self.all_imag_files = []
         self.sequence_busy = False
 
-    def update_status(self, message, timeout_ms=5000):
+    def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
 
     def show_error(self, message):
@@ -1080,7 +1080,9 @@ def test_cinema_menu_actions_follow_the_phase():
             for widgets in view._gated_actions.values()
             for widget in widgets
         ]
-        assert len(gated) == 8
+        # File → Load is the only load menu, so each action has one widget.
+        assert len(gated) == 6
+        assert all(len(widgets) == 1 for widgets in view._gated_actions.values())
         originals = [widget.toolTip() for widget in gated]
         assert all(widget.isEnabled() for widget in gated)
         commit(view, Event.CINEMA_STARTED)

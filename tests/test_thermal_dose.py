@@ -623,7 +623,7 @@ def test_cinema_player_stays_usable_with_the_dose_dialog(monkeypatch):
     def show_error(message):
         view.errors.append(message)
 
-    def update_status(message, timeout_ms=5000):
+    def update_status(message, timeout_ms=5000, level=None):
         view.statuses.append(message)
         view.status_timeouts.append(timeout_ms)
 
@@ -698,7 +698,7 @@ class _FakeView:
     def show_error(self, message):
         self.errors.append(message)
 
-    def update_status(self, message, timeout_ms=5000):
+    def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
         self.status_timeouts.append(timeout_ms)
 

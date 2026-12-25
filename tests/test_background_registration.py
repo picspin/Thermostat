@@ -20,7 +20,7 @@ class FakeView:
         self.status_timeouts = []
         self.sequence_busy = False
 
-    def update_status(self, message, timeout_ms=5000):
+    def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
         self.status_timeouts.append(timeout_ms)
 

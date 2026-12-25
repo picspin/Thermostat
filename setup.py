@@ -6,6 +6,9 @@ setup(
     description="MR热测量系统 - 用于磁共振成像热图分析的应用程序",
     author="MR Thermometry Team",
     packages=find_packages(),
+    # The window reads this QSS from the views package. icon.png stays
+    # outside the package; a pip install still prints "Icon not found".
+    package_data={"mvc.views": ["thermometry.qss"]},
     install_requires=[
         "numpy>=1.20.0",
         "matplotlib>=3.4.0",

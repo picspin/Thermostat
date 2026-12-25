@@ -31,7 +31,24 @@
 # mvc/main.py
 
 import sys
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
+
+
+def configure_high_dpi():
+    """Enable scaling before QApplication so the QSS point size tracks the screen.
+
+    Qt 5.15 already scales, but the default rounding policy can snap a
+    fractional Windows or macOS factor to an integer. PassThrough keeps
+    the factor the platform reported.
+    """
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    policy = getattr(Qt, "HighDpiScaleFactorRoundingPolicy", None)
+    if policy is not None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(policy.PassThrough)
+
+
 from mvc.models.thermometry_model import ThermometryModel
 from mvc.models.cinema_model import CinemaModel
 from mvc.models.thermostat_model import ThermostatModel
@@ -41,6 +58,7 @@ from mvc.controllers.advanced_features_controller import AdvancedFeaturesControl
 
 def main():
     """Main application entry point."""
+    configure_high_dpi()
     app = QApplication(sys.argv)
     
     # Create models

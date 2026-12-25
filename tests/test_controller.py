@@ -14,7 +14,7 @@ class FakeView:
         self.errors = []
         self.temperature_updates = []
 
-    def update_status(self, message, timeout_ms=5000):
+    def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
         self.status_timeouts = getattr(self, "status_timeouts", [])
         self.status_timeouts.append(timeout_ms)
