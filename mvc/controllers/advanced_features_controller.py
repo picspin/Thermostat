@@ -183,7 +183,10 @@ class AdvancedFeaturesController:
             self.progress_dialog.show()
             
             # Calculate temperature maps for the sequence
-            self.view.update_status("Generating temperature map sequence...")
+            self.view.update_status(
+                "Generating temperature map sequence...",
+                level=LogLevel.DEBUG,
+            )
             self._cinema_stop = threading.Event()
             if self._cinema_job is None:
                 self._cinema_job = BackgroundCall()
@@ -467,7 +470,10 @@ class AdvancedFeaturesController:
                 )
                 
                 if success:
-                    self.view.update_status(f"Video saved to {file_path}")
+                    self.view.update_status(
+                        f"Video saved to {file_path}",
+                        level=LogLevel.INFO,
+                    )
                 else:
                     self.view.show_error("Failed to save video")
         
@@ -651,7 +657,10 @@ class AdvancedFeaturesController:
                 return
                 
             # Calculate temperature curve for ROI
-            self.view.update_status("Calculating ROI temperature curve...")
+            self.view.update_status(
+                "Calculating ROI temperature curve...",
+                level=LogLevel.DEBUG,
+            )
             self.thermostat_model.calculate_roi_temperature_curve(
                 self.view.temperature_sequence,
                 self.view.roi_manager.mask
@@ -722,7 +731,10 @@ class AdvancedFeaturesController:
             if file_path:
                 success = self.thermostat_model.save_temperature_curve_data(file_path)
                 if success:
-                    self.view.update_status(f"Temperature curve data saved to {file_path}")
+                    self.view.update_status(
+                        f"Temperature curve data saved to {file_path}",
+                        level=LogLevel.INFO,
+                    )
                 else:
                     self.view.show_error("Failed to save temperature curve data")
         

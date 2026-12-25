@@ -3,6 +3,10 @@
 Uses the offscreen Qt platform from conftest.py. No visible display server.
 """
 
+import sys
+from pathlib import Path
+
+import pytest
 from PyQt5.QtWidgets import (
     QApplication,
     QAction,
@@ -14,7 +18,13 @@ from PyQt5.QtWidgets import (
 )
 
 from mvc.views.log_level import LogLevel
-from mvc.views.thermometry_view import FolderSelectionDialog, ThermometryView
+from mvc.views.thermometry_view import (
+    LOG_RECORD_LIMIT,
+    FolderSelectionDialog,
+    ThermometryView,
+    load_stylesheet,
+    stylesheet_path,
+)
 
 
 if QApplication.instance() is None:
@@ -287,10 +297,11 @@ def test_import_dialog_hint_is_one_line_with_a_tooltip():
         assert len(hints) == 1
         hint = hints[0]
         assert "\n" not in hint.text()
+        assert "Ctrl" in hint.text()
+        assert ".dcm" in hint.text()
+        assert "recursively" in hint.text()
         assert hint.toolTip()
         assert "Add Folder" in hint.toolTip()
-        assert ".dcm" in hint.toolTip()
-        assert "recursively" in hint.toolTip()
         for label in dialog.findChildren(QLabel):
             assert "0066cc" not in label.styleSheet()
             assert "font-weight" not in label.styleSheet()
@@ -325,13 +336,36 @@ def test_about_holds_the_author_and_load_menu_is_not_duplicated(monkeypatch):
         assert "Not a treatment endpoint." in shown["text"]
         assert not any("Xiaolei" in label.text() for label in view.findChildren(QLabel))
 
-        titles = []
+        menus = {}
         for action in view.menuBar().actions():
             menu = action.menu()
             if menu is not None:
-                titles.append(menu.title().replace("&", ""))
-        assert "Batch" not in titles
-        assert "Help" in titles
+                menus[menu.title().replace("&", "")] = menu
+        assert "Batch" not in menus
+        assert "Help" in menus
+        load_menu = None
+        for action in menus["File"].actions():
+            child = action.menu()
+            if child is not None and child.title().replace("&", "") == "Load":
+                load_menu = child
+        assert load_menu is not None
+        load_texts = [action.text() for action in load_menu.actions()]
+        assert load_texts == [
+            "Load Baseline Sequence",
+            "Load Sequence",
+            "Load B0 Map DICOM",
+        ]
+        tool_texts = [action.text() for action in menus["Tools"].actions()]
+        assert "Cinema" in tool_texts
+        assert "Thermostat" in tool_texts
+        about = [
+            action
+            for action in menus["Help"].actions()
+            if action.text() == "About"
+        ]
+        assert len(about) == 1
+        about[0].trigger()
+        assert shown["title"] == "About MR Thermometry"
         action_text = [action.text() for action in view.findChildren(QAction)]
         assert action_text.count("Load Baseline Sequence") == 1
         assert action_text.count("Load Sequence") == 1
@@ -340,6 +374,81 @@ def test_about_holds_the_author_and_load_menu_is_not_duplicated(monkeypatch):
         sheet = view.styleSheet()
         assert "font-size: 10pt" in sheet
         assert "#0066cc" not in sheet
+        assert "#444444" not in sheet
     finally:
         view.close()
         _QT_APP.processEvents()
+
+
+def test_log_append_keeps_a_cursor_and_reset_drops_old_lines():
+    view = ThermometryView()
+    try:
+        _show(view, 800, 600)
+        view.update_status("one", level=LogLevel.INFO)
+        view.update_status("two", level=LogLevel.INFO)
+        cursor = view.log_area.textCursor()
+        cursor.setPosition(2)
+        view.log_area.setTextCursor(cursor)
+        view.update_status("three", level=LogLevel.INFO)
+        assert view.log_area.textCursor().position() == 2
+        assert "one" in view.log_area.toPlainText()
+        assert "three" in view.log_area.toPlainText()
+
+        view.show_error("boom")
+        assert "ERROR: boom" in view.log_area.toPlainText()
+        assert view.statusBar.currentMessage() == "three"
+        with pytest.raises(TypeError):
+            view.update_status("nope", level="INFO")
+        assert view.statusBar.currentMessage() == "three"
+        assert "nope" not in view.log_area.toPlainText()
+
+        view.reset_ui()
+        assert "one" not in view.log_area.toPlainText()
+        assert view.log_area.isVisible() is False
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_log_drops_lines_past_the_cap(monkeypatch):
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.LOG_RECORD_LIMIT",
+        2,
+    )
+    assert LOG_RECORD_LIMIT == 400
+    view = ThermometryView()
+    try:
+        view.update_status("one", level=LogLevel.INFO)
+        view.update_status("two", level=LogLevel.INFO)
+        view.update_status("three", level=LogLevel.INFO)
+        assert [item[2] for item in view._log_records] == ["two", "three"]
+        assert "one" not in view.log_area.toPlainText()
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_missing_stylesheet_does_not_stop_startup(monkeypatch):
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.load_stylesheet",
+        lambda: "",
+    )
+    view = ThermometryView()
+    try:
+        assert view.styleSheet() == ""
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_stylesheet_path_and_package_data():
+    source = stylesheet_path()
+    assert source.endswith("thermometry.qss")
+    assert "font-size: 10pt" in load_stylesheet()
+    setup = (Path(__file__).resolve().parents[1] / "setup.py").read_text()
+    assert 'package_data={"mvc.views": ["thermometry.qss"]}' in setup
+
+
+def test_frozen_stylesheet_path_uses_the_bundle_root(monkeypatch):
+    monkeypatch.setattr(sys, "_MEIPASS", "/frozen/root", raising=False)
+    assert stylesheet_path().replace("\\", "/") == "/frozen/root/thermometry.qss"

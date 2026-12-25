@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QSlider, QScrollArea, QSizePolicy, QFrame, QMessageBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QTimer
-from PyQt5.QtGui import QPainter, QPen, QColor, QCursor, QIcon
+from PyQt5.QtGui import QPainter, QPen, QColor, QCursor, QIcon, QTextCursor
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 import matplotlib.pyplot as plt
@@ -40,8 +40,22 @@ def stylesheet_path():
 
 
 def load_stylesheet():
-    with open(stylesheet_path(), encoding="utf-8") as handle:
-        return handle.read()
+    """Read the QSS. A missing file prints a note and returns empty.
+
+    Same rule as the window icon: startup still opens. An empty sheet
+    leaves the platform style in place.
+    """
+    path = stylesheet_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        print(f"Stylesheet not found at: {path}")
+        return ""
+
+
+# The processing log keeps this many lines. Older lines are dropped.
+LOG_RECORD_LIMIT = 400
 
 
 def unify_layout(layout):
@@ -793,7 +807,8 @@ class ThermometryView(QMainWindow):
             # Redraw canvas
             self.canvas.draw()
             
-            # Update status
+            # Status bar only. Window edits call this again, so it is not a
+            # log line. The controller records the calculation itself.
             mean_temp = np.mean(temperature_map)
             self.update_status(f"Temperature calculation complete. Mean temperature: {mean_temp:.2f}°C")
             
@@ -868,27 +883,75 @@ class ThermometryView(QMainWindow):
         until the next status update, which is used for a registration warning
         that must not disappear behind "Temperature calculation complete".
 
-        ``level`` is a ``LogLevel`` value. ``None`` stays on the status bar
-        only. The log does not inspect words inside ``message``.
+        ``level`` is ``None`` or a ``LogLevel`` constant. ``None`` stays on
+        the status bar only. The log does not inspect words inside
+        ``message``. A bad level raises before the status bar changes.
+        Progress is ``DEBUG``, finished loads, calculations, and saves are
+        ``INFO``, quality warnings are ``WARNING``. Errors go through
+        ``show_error``, which records ``ERROR`` without replacing the
+        status line.
         """
+        level = LogLevel.coerce(level)
         self.statusBar.showMessage(message, timeout_ms)
         if level is None:
             return
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        records = getattr(self, "_log_records", None)
-        if records is None:
-            self._log_records = []
-        self._log_records.append((int(level), timestamp, message))
-        self._refresh_log()
+        self._record_log(level, message)
 
     def _log_threshold(self):
         combo = getattr(self, "log_level_combo", None)
         if combo is None:
             return LogLevel.INFO
         data = combo.currentData()
-        return LogLevel.INFO if data is None else int(data)
+        if data is None:
+            return LogLevel.INFO
+        return LogLevel.coerce(data)
+
+    def _record_log(self, level, message):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        if getattr(self, "_log_records", None) is None:
+            self._log_records = []
+        self._log_records.append((int(level), timestamp, message))
+        overflow = len(self._log_records) > LOG_RECORD_LIMIT
+        if overflow:
+            del self._log_records[: len(self._log_records) - LOG_RECORD_LIMIT]
+            self._refresh_log()
+            return
+        if level < self._log_threshold():
+            return
+        area = getattr(self, "log_area", None)
+        if area is None:
+            return
+        self._append_log_line(
+            f"[{timestamp}] {LogLevel.name(level)}: {message}"
+        )
+
+    def _append_log_line(self, line):
+        """Add one visible line without wiping a selection in the middle."""
+        area = self.log_area
+        cursor = area.textCursor()
+        position = cursor.position()
+        anchor = cursor.anchor()
+        end_pos = max(0, area.document().characterCount() - 1)
+        follow_end = position == anchor == end_pos
+        writer = QTextCursor(area.document())
+        writer.movePosition(QTextCursor.End)
+        if area.toPlainText():
+            writer.insertText("\n" + line)
+        else:
+            writer.insertText(line)
+        if follow_end:
+            area.moveCursor(QTextCursor.End)
+            scrollbar = area.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+        else:
+            restored = area.textCursor()
+            restored.setPosition(min(anchor, position))
+            restored.setPosition(max(anchor, position), QTextCursor.KeepAnchor)
+            area.setTextCursor(restored)
+        area.setVisible(True)
 
     def _refresh_log(self):
+        """Rebuild the pane after the filter changes or old lines are dropped."""
         area = getattr(self, "log_area", None)
         if area is None:
             return
@@ -900,8 +963,18 @@ class ThermometryView(QMainWindow):
         ]
         area.setVisible(bool(lines))
         area.setPlainText("\n".join(lines))
-        scrollbar = area.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        if lines:
+            area.moveCursor(QTextCursor.End)
+            scrollbar = area.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _clear_log(self):
+        self._log_records = []
+        area = getattr(self, "log_area", None)
+        if area is None:
+            return
+        area.clear()
+        area.setVisible(False)
 
     def _on_log_level_changed(self, _index=None):
         self._refresh_log()
@@ -917,7 +990,12 @@ class ThermometryView(QMainWindow):
         )
 
     def show_error(self, message):
-        """Show an error message."""
+        """Show an error message and keep it in the log at ERROR.
+
+        The status bar is left alone so a pinned warning is not replaced
+        by the dialog text.
+        """
+        self._record_log(LogLevel.ERROR, message)
         error_dialog = QErrorMessage(self)
         error_dialog.showMessage(message)
         
@@ -1052,8 +1130,9 @@ class ThermometryView(QMainWindow):
         # clears the two-frame images, not the loaded sequence paths.
         self.cursor_label.setText("Position: N/A")
         self.value_label.setText("Value: N/A")
-        
-        # Update status
+        # Drop the previous study's log. The controller then records
+        # "All data reset" at INFO, so the pane matches the status line.
+        self._clear_log()
         self.update_status("Ready")
 
     def on_save_roi_mask(self):
@@ -1065,7 +1144,7 @@ class ThermometryView(QMainWindow):
         name, ok = QInputDialog.getText(self, "Save ROI", "Enter ROI name:")
         if ok and name:
             self.save_roi_mask_signal.emit(name, self.roi_manager.roi_points)
-            self.update_status(f"ROI saved as '{name}'")
+            self.update_status(f"ROI saved as '{name}'", level=LogLevel.INFO)
     
     def on_load_roi_mask(self):
         """Load a saved ROI mask."""
@@ -1111,7 +1190,8 @@ class ThermometryView(QMainWindow):
                 self.import_component_pair = dialog.component_pair()
                 self.batch_load_dicom_signal.emit(selected_folders)
                 self.update_status(
-                    f"Scanning {len(selected_folders)} path(s) for DICOM and NIfTI..."
+                    f"Scanning {len(selected_folders)} path(s) for DICOM and NIfTI...",
+                    level=LogLevel.DEBUG,
                 )
             else:
                 self.show_error("No folders or files selected")
@@ -1139,7 +1219,10 @@ class ThermometryView(QMainWindow):
             
             # Update display
             self.update_temperature_display(self.temperature_map)
-            self.update_status(f"Auto window: Center={window_center:.1f}°C, Width={window_width:.1f}°C")
+            self.update_status(
+                f"Auto window: Center={window_center:.1f}°C, Width={window_width:.1f}°C",
+                level=LogLevel.DEBUG,
+            )
         else:
             self.show_error("No temperature map available")
 
@@ -1203,7 +1286,9 @@ class FolderSelectionDialog(QDialog):
         unify_layout(layout)
 
         hint = QLabel(
-            "Add folders or files, select the paths, then OK."
+            "Add Folder or Add Files (.dcm, extensionless DICOM, .nii, "
+            ".nii.gz). Hold Ctrl to select multiple paths, then OK. "
+            "Folders are scanned recursively."
         )
         hint.setObjectName("dialogHint")
         hint.setWordWrap(True)

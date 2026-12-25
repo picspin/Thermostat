@@ -16,6 +16,7 @@ from mvc.controllers.advanced_features_controller import AdvancedFeaturesControl
 from mvc.controllers.thermometry_controller import ThermometryController
 from mvc.models.app_state import Action, AppState, Event, Phase
 from mvc.controllers.app_phase import commit
+from mvc.views.log_level import LogLevel
 from mvc.views.thermometry_view import ThermometryView
 
 
@@ -30,6 +31,7 @@ class _Label:
 class _StatusView:
     def __init__(self):
         self.statuses = []
+        self.log_levels = []
         self.errors = []
         self.frame_counts = None
         self.all_real_files = []
@@ -38,6 +40,7 @@ class _StatusView:
 
     def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
+        self.log_levels.append(level)
 
     def show_error(self, message):
         self.errors.append(message)
@@ -1043,6 +1046,7 @@ def test_reset_data_resets_the_widgets_once():
     thermo.reset_data()
     assert calls == ["ui"]
     assert any("All data reset" in item for item in view.statuses)
+    assert view.log_levels[-1] == LogLevel.INFO
     assert view.app_state.phase is Phase.EMPTY
 
 

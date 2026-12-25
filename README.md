@@ -70,7 +70,7 @@ MR热统计系统是一个用于磁共振成像（MRI）热图分析的Python应
 
 ## 使用说明
 
-界面文字是英文。下面用的是窗口上的原标签。左栏按 **1 Load**、**2 Process**、**3 Results** 排列。作者署名在 **Help → About**，不在主窗口底栏。处理日志在图像下方，用 **Debug / Info / Warning / Error** 决定显示，不按消息里的关键词。
+界面文字是英文。下面用的是窗口上的原标签。左栏按 **1 Load**、**2 Process**、**3 Results** 排列。作者署名在 **Help → About**，不在主窗口底栏。处理日志在图像下方，用 **Debug / Info / Warning / Error** 决定显示，不按消息里的关键词。进度是 Debug，加载、计算完成和保存是 Info，配准质量不足是 Warning，错误对话框同时记一条 Error。Reset All 会清掉旧日志。
 
 ### 两帧温度
 1. 主窗口分组 **1 Load** 里只有两次导入：**Load Baseline Sequence**（基线，原来的第 1 帧）和 **Load Sequence**（要比较的那一组）。分组里的说明写明两者关系：两帧温度用各自第一帧，Cinema 用序列的每一帧，只导入一个序列时用它自己的第一帧当基线。需要 B0 时再点 **Load B0 Map DICOM**，B0 不在这两次导入里。主窗口没有四个 Real / Imaginary 单张按钮，也没有名为 “Batch Load DICOM Files” 的按钮，也没有单独的 Batch 菜单。

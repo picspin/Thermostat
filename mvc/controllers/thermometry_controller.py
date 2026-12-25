@@ -165,7 +165,10 @@ class ThermometryController:
             self.view.show_error("Missing required images for motion correction")
             return False
 
-        self.view.update_status("Applying motion correction...")
+        self.view.update_status(
+            "Applying motion correction...",
+            level=LogLevel.DEBUG,
+        )
         try:
             result = self.registrar.register_complex(
                 fixed_real=self.model.real1,
@@ -290,7 +293,10 @@ class ThermometryController:
                 spacing_mm=spacing_mm,
             )
 
-        self.view.update_status("Applying motion correction...")
+        self.view.update_status(
+            "Applying motion correction...",
+            level=LogLevel.DEBUG,
+        )
         self._set_wait_cursor()
         started = commit(self.view, Event.MOTION_STARTED)
         if not started.applied:
@@ -409,7 +415,10 @@ class ThermometryController:
                     level=LogLevel.WARNING,
                 )
             else:
-                self.view.update_status("Temperature calculation complete")
+                self.view.update_status(
+                    "Temperature calculation complete",
+                    level=LogLevel.INFO,
+                )
         else:
             self.view.show_error("Temperature calculation failed")
         return bool(success)
@@ -449,7 +458,10 @@ class ThermometryController:
                 import traceback
                 traceback.print_exc()
             if self._motion_cancelled:
-                self.view.update_status("Motion correction cancelled")
+                self.view.update_status(
+                    "Motion correction cancelled",
+                    level=LogLevel.INFO,
+                )
                 return
             if snapshot != self._image_snapshot():
                 self.view.show_error(
@@ -480,7 +492,9 @@ class ThermometryController:
             self.view.show_error(f"Error in motion correction: {result.message}")
             return False
         self.model.registration_result = result
-        level = LogLevel.WARNING if result.status == "warning" else None
+        level = (
+            LogLevel.WARNING if result.status == "warning" else LogLevel.INFO
+        )
         self.view.update_status(self._registration_status(result), level=level)
         return True
 
@@ -571,7 +585,10 @@ class ThermometryController:
             traceback.print_exc()
         commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
         if hasattr(self.view, "update_status"):
-            self.view.update_status("Cancelling motion correction...")
+            self.view.update_status(
+                "Cancelling motion correction...",
+                level=LogLevel.DEBUG,
+            )
 
     def _close_motion_dialog(self, log=True):
         return dismiss_dialog(self, "_motion_dialog", log=log)
@@ -616,7 +633,7 @@ class ThermometryController:
             return
         if hasattr(self.view, "reset_ui"):
             self.view.reset_ui()
-        self.view.update_status("All data reset")
+        self.view.update_status("All data reset", level=LogLevel.INFO)
         
     def save_temperature_map(self, file_path):
         """Handle saving temperature map as image."""
@@ -626,7 +643,10 @@ class ThermometryController:
             
         success = self.model.save_temperature_jpg(file_path)
         if success:
-            self.view.update_status(f"Temperature map saved to {file_path}")
+            self.view.update_status(
+                f"Temperature map saved to {file_path}",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to save temperature map")
             
@@ -643,7 +663,10 @@ class ThermometryController:
             success = self.model.save_temperature_data(file_path)
             
         if success:
-            self.view.update_status(f"Temperature data saved to {file_path}")
+            self.view.update_status(
+                f"Temperature data saved to {file_path}",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to save temperature data")
     
@@ -714,7 +737,10 @@ class ThermometryController:
         stats = self.model.get_roi_stats(mask)
         if stats:
             self.view.update_roi_stats(stats)
-            self.view.update_status(f"ROI statistics: {stats['average']:.2f}°C ± {stats['std_dev']:.2f}°C")
+            self.view.update_status(
+                f"ROI statistics: {stats['average']:.2f}°C ± {stats['std_dev']:.2f}°C",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to calculate ROI statistics")
             
@@ -734,7 +760,10 @@ class ThermometryController:
                 f.write(f"Maximum Temperature: {stats['max']:.2f}°C\n")
                 f.write(f"Number of Pixels: {stats['count']}\n")
                 
-            self.view.update_status(f"ROI statistics saved to {file_path}")
+            self.view.update_status(
+                f"ROI statistics saved to {file_path}",
+                level=LogLevel.INFO,
+            )
             return True
         except Exception as e:
             self.view.show_error(f"Failed to save ROI statistics: {str(e)}")
@@ -743,7 +772,10 @@ class ThermometryController:
     def save_roi_mask(self, name, points):
         """Save ROI to the model."""
         self.model.save_roi(name, points)
-        self.view.update_status(f"ROI '{name}' saved successfully")
+        self.view.update_status(
+            f"ROI '{name}' saved successfully",
+            level=LogLevel.INFO,
+        )
         
     def get_saved_rois(self):
         """Get list of saved ROIs and display them."""
@@ -754,7 +786,10 @@ class ThermometryController:
         """Load ROI from the model."""
         success = self.model.load_roi(name)
         if success:
-            self.view.update_status(f"ROI '{name}' loaded successfully")
+            self.view.update_status(
+                f"ROI '{name}' loaded successfully",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error(f"Failed to load ROI '{name}'")
 

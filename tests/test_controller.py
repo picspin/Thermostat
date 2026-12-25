@@ -6,16 +6,19 @@ import numpy as np
 
 from mvc.controllers.thermometry_controller import ThermometryController
 from mvc.models.registration import RegistrationConfig, RegistrationResult
+from mvc.views.log_level import LogLevel
 
 
 class FakeView:
     def __init__(self):
         self.statuses = []
         self.errors = []
+        self.levels = []
         self.temperature_updates = []
 
     def update_status(self, message, timeout_ms=5000, level=None):
         self.statuses.append(message)
+        self.levels.append(level)
         self.status_timeouts = getattr(self, "status_timeouts", [])
         self.status_timeouts.append(timeout_ms)
 
@@ -94,6 +97,8 @@ def test_apply_motion_correction_stores_result_without_mutating_originals():
     assert registrar.calls[0]["moving_real"] is model.real2
     assert registrar.calls[0]["moving_imag"] is model.imag2
     assert "Motion correction applied" in view.statuses[-1]
+    assert view.levels[0] == LogLevel.DEBUG
+    assert view.levels[-1] == LogLevel.INFO
     assert view.errors == []
 
 
@@ -117,6 +122,7 @@ def test_apply_motion_correction_reports_warning():
     assert controller.apply_motion_correction() is True
 
     assert any("Warning: Registration quality" in item for item in view.statuses)
+    assert view.levels[-1] == LogLevel.WARNING
 
 
 def test_registration_warning_survives_the_completion_status():
@@ -126,6 +132,7 @@ def test_registration_warning_survives_the_completion_status():
 
     assert "Temperature calculation complete" in view.statuses[-1]
     assert "Warning: Registration quality" in view.statuses[-1]
+    assert view.levels[-1] == LogLevel.WARNING
     assert view.status_timeouts[-1] == 0
 
 
@@ -265,6 +272,8 @@ def test_calculate_temperature_without_motion_correction_does_not_register():
 
     assert registrar.calls == []
     assert model.calc_kwargs["use_registration"] is False
+    assert view.statuses[-1] == "Temperature calculation complete"
+    assert view.levels[-1] == LogLevel.INFO
 
 
 class _Combo:
@@ -273,6 +282,17 @@ class _Combo:
 
     def currentText(self):
         return self._text
+
+
+def test_a_saved_map_is_logged_at_info():
+    controller, model, view, _ = _controller(_result())
+    model.temperature_map = np.zeros((2, 2))
+    model.save_temperature_jpg = lambda _path: True
+
+    controller.save_temperature_map("map.jpg")
+
+    assert view.statuses[-1] == "Temperature map saved to map.jpg"
+    assert view.levels[-1] == LogLevel.INFO
 
 
 def test_head_body_part_selects_rigid_preset():
