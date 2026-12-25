@@ -67,6 +67,8 @@ def _write_dicom(
     b0=3.0,
     acquisition_time=None,
     acquisition_datetime=None,
+    echo_number=None,
+    slice_location=None,
 ):
     stored = np.asarray(pixels)
     if stored.dtype.kind == "f":
@@ -108,6 +110,10 @@ def _write_dicom(
         dataset.AcquisitionTime = acquisition_time
     if acquisition_datetime is not None:
         dataset.AcquisitionDateTime = acquisition_datetime
+    if echo_number is not None:
+        dataset.EchoNumbers = int(echo_number)
+    if slice_location is not None:
+        dataset.SliceLocation = float(slice_location)
     dataset.save_as(
         str(path),
         implicit_vr=False,
@@ -892,3 +898,197 @@ def test_signed_batch_applies_one_mapping_even_when_later_frames_are_unsigned(tm
     assert np.isfinite(controller.model.temperature_map).any()
     # Temperature must be in a plausible PRF range (not ~half-cycle error).
     assert np.max(np.abs(controller.model.temperature_change)) < 10.0
+
+
+def _real_imag_echo(folder, name, echo, te, clock, slice_location=None):
+    _write_dicom(
+        folder / f"{name}_real.dcm",
+        _constant(10),
+        image_type=["ORIGINAL", "PRIMARY", "REAL"],
+        acquisition_time=clock,
+        te=te,
+        echo_number=echo,
+        slice_location=slice_location,
+    )
+    _write_dicom(
+        folder / f"{name}_imag.dcm",
+        _constant(0),
+        image_type=["ORIGINAL", "PRIMARY", "IMAGINARY"],
+        acquisition_time=clock,
+        te=te,
+        echo_number=echo,
+        slice_location=slice_location,
+    )
+
+
+def test_multi_echo_same_time_is_one_frame_and_keeps_both_echoes(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000")
+
+    result = import_sequences([str(folder)])
+
+    assert result.problems == []
+    assert len(result.real_sources) == 1
+    assert len(result.imag_sources) == 1
+    assert result.echo_count == 2
+    stack = result.echo_stacks[0]
+    assert [item[0] for item in stack] == [10.0, 12.0]
+    assert "e1_real.dcm" in stack[0][1]
+    notes = " ".join(message for _, message in result.notes)
+    assert "Multi-echo" in notes
+    assert "not Cinema frames" in notes
+
+
+def test_two_slices_of_two_echoes_stay_two_time_frames(tmp_path):
+    folder = Path(tmp_path)
+    for slice_location in (0.0, 5.0):
+        for echo, te in ((1, 10.0), (2, 12.0)):
+            _real_imag_echo(
+                folder,
+                f"s{slice_location:g}_e{echo}",
+                echo,
+                te,
+                "100000",
+                slice_location=slice_location,
+            )
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    assert result.echo_count == 2
+    assert all(stack is not None and len(stack) == 2 for stack in result.echo_stacks)
+
+
+def test_same_echo_at_two_times_is_not_collapsed(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "early", 1, 10.0, "100000")
+    _real_imag_echo(folder, "late", 1, 10.0, "100200")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    assert result.echo_count == 1
+    assert result.echo_stacks == [None, None]
+    notes = " ".join(message for _, message in result.notes)
+    assert "Single-echo" in notes
+    assert "not available" in notes
+
+
+def test_echoes_stamped_within_one_second_collapse(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.05")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 1
+    assert result.echo_count == 2
+    assert [item[0] for item in result.echo_stacks[0]] == [10.0, 12.0]
+
+
+def test_a_later_echo_joins_the_nearer_dynamic(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "early", 1, 10.0, "100000")
+    _real_imag_echo(folder, "late", 1, 10.0, "100000.80")
+    _real_imag_echo(folder, "late_e2", 2, 12.0, "100000.85")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    stacks = [stack for stack in result.echo_stacks if stack]
+    assert len(stacks) == 1
+    assert "late_real.dcm" in stacks[0][0][1]
+    assert "early_real.dcm" in result.real_sources[0]
+
+
+def test_echoes_chain_across_more_than_one_second_from_the_first(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.90")
+    _real_imag_echo(folder, "e3", 3, 14.0, "100001.80")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 1
+    assert [item[0] for item in result.echo_stacks[0]] == [10.0, 12.0, 14.0]
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
+def test_a_leftover_echo_next_to_a_collapsed_group_is_noted(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "late", 3, 14.0, "100005")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" in notes
+
+
+def test_later_single_echo_dynamics_are_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    for index, clock in enumerate(("100100", "100200", "100300")):
+        _real_imag_echo(folder, f"dyn{index}", 1, 10.0, clock)
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 4
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
+def test_a_far_extra_echo_is_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "much_later", 3, 14.0, "100300")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+
+def test_far_different_echo_numbers_are_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "echo3", 3, 14.0, "100140")
+    _real_imag_echo(folder, "echo4", 4, 16.0, "100320")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 3
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+    apart = Path(tmp_path) / "apart"
+    apart.mkdir()
+    _real_imag_echo(apart, "only1", 1, 10.0, "100000")
+    _real_imag_echo(apart, "only2", 2, 12.0, "100140")
+    distant = import_sequences([str(apart)])
+    assert len(distant.real_sources) == 2
+    distant_notes = " ".join(message for _, message in distant.notes)
+    assert "not combined" not in distant_notes
+    assert "Single-echo" in distant_notes
+
+
+def test_echoes_more_than_one_second_apart_stay_split_and_are_noted(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100002")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 2
+    assert result.echo_count == 1
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" in notes
+    assert "Single-echo" not in notes

@@ -9,6 +9,73 @@ import cv2
 from datetime import datetime
 import gc
 from mvc.models.registration import RegistrationConfig, SimpleITKRegistrar
+from mvc.models.thermometry_model import load_echo_stack
+
+def _frame_was_corrected(note):
+    """True when a polynomial was actually subtracted on that frame.
+
+    A fat attempt that failed and then fell back to the tissue reference
+    still says "not applied" for the fat step.  That frame counts as
+    corrected because the tissue polynomial was subtracted.
+    """
+
+    return "polynomial subtracted" in (note or "")
+
+
+def _summarize_drift_notes(notes, frame_count):
+    """One status line for a cinema run.
+
+    Only frames that kept their original phase count as not applied.
+    Order changes and uniform-phase removals are counted across the run,
+    so an early warning is not dropped when the last frame is quiet.
+    A run that subtracted on every frame with no warning keeps the last
+    frame's note.  Options that were off produce no notes, and the
+    summary stays empty.
+    """
+
+    if not notes or frame_count <= 0:
+        return ""
+    refused = [note for note in notes if not _frame_was_corrected(note)]
+    lowered = sum("lowered from 2 to 1" in note for note in notes)
+    uniform = sum("uniform phase" in note for note in notes)
+    parts = []
+    if refused:
+        parts.append(
+            "Drift or water–fat calibration was not applied on "
+            f"{len(refused)}/{frame_count} frames. {refused[0]}"
+        )
+    if lowered:
+        parts.append(
+            f"Order lowered from 2 to 1 on {lowered}/{frame_count} frames."
+        )
+    if uniform:
+        parts.append(
+            "A uniform reference phase was removed on "
+            f"{uniform}/{frame_count} frames."
+        )
+    if parts:
+        return " ".join(parts)
+    return notes[-1]
+
+
+def drift_summary_timeout_ms(summary):
+    """0 keeps a refusal or a warning on screen.  A plain success uses 5 s."""
+
+    text = summary or ""
+    sticky = (
+        "not applied on" in text
+        or "not subtracted" in text
+        or "lowered from 2 to 1 on" in text
+        or "uniform reference phase" in text
+    )
+    return 0 if sticky else 5000
+
+
+def _echo_stack_at(echo_stacks, index):
+    if not echo_stacks or index is None or index < 0 or index >= len(echo_stacks):
+        return None
+    return load_echo_stack(echo_stacks[index])
+
 
 def _reject_registration(result):
     """Return a short reason to drop a frame, or None to keep the warp.
@@ -60,11 +127,19 @@ class CinemaModel(QObject):
         # Set for the run that produced temperature_sequence.  False means
         # the maps are consecutive-pair changes, not absolute temperature.
         self.motion_correction_applied = False
+        # Empty when drift and fat reference were off.  A run that
+        # subtracted a polynomial on every frame keeps the last frame's
+        # note, plus counts if any frame lowered the order or removed a
+        # uniform phase.
+        self.drift_summary = ""
         
     def calculate_temperature_sequence(self, real_files, imag_files, original_temperature=37.0, 
                                       apply_gaussian=False, apply_b0_correction=False,
+                                      apply_drift_correction=False,
                                       apply_motion_correction=False, registrar=None,
-                                      registration_config=None, stop_event=None):
+                                      registration_config=None, stop_event=None,
+                                      drift_order=2, apply_fat_reference=False,
+                                      drift_exclude_mask=None, echo_stacks=None):
         """Calculate temperature maps for a sequence of real/imaginary file pairs.
 
         Motion correction is off unless ``apply_motion_correction`` is passed.
@@ -104,6 +179,8 @@ class CinemaModel(QObject):
         # Consecutive-pair maps stay as they are; CEM43 must not treat them
         # as absolute temperature.  This flag does not change the warp.
         self.motion_correction_applied = bool(apply_motion_correction)
+        self.drift_summary = ""
+        drift_notes = []
         
         # Calculate total number of pairs
         total_pairs = len(real_files) - 1
@@ -193,14 +270,22 @@ class CinemaModel(QObject):
                     use_registration = True
                 
                 # Calculate temperature
+                self._set_frame_echoes(echo_stacks, fixed_index, moving_index)
                 success = self.thermometry_model.calculate_temperature(
                     original_temperature=original_temperature,
                     apply_gaussian_filter=apply_gaussian,
                     apply_b0_correction=apply_b0_correction,
+                    apply_drift_correction=apply_drift_correction,
                     use_registration=use_registration,
+                    drift_order=drift_order,
+                    apply_fat_reference=apply_fat_reference,
+                    drift_exclude_mask=drift_exclude_mask,
                 )
                 
                 if success and self.thermometry_model.temperature_map is not None:
+                    note = getattr(self.thermometry_model, "drift_note", "") or ""
+                    if note:
+                        drift_notes.append(note)
                     self._record_frame(self.thermometry_model.temperature_map)
                 else:
                     # If calculation fails, add None to maintain sequence
@@ -211,9 +296,19 @@ class CinemaModel(QObject):
                 self.error_occurred.emit(f"Error processing pair {i+1}: {str(e)}")
                 self._record_frame(None)
         
+        self.drift_summary = _summarize_drift_notes(
+            drift_notes, len(self.temperature_sequence)
+        )
         # Emit completion signal with the sequence
         self.calculation_complete.emit(self.temperature_sequence)
         return self.temperature_sequence
+
+    def _set_frame_echoes(self, echo_stacks, fixed_index, moving_index):
+        """Attach this pair's extra echoes.  Single-echo frames clear them."""
+
+        model = self.thermometry_model
+        model.baseline_echoes = _echo_stack_at(echo_stacks, fixed_index)
+        model.current_echoes = _echo_stack_at(echo_stacks, moving_index)
 
     def _load_sequence_image(self, load, path, message):
         """Load one sequence image.  Failure records this frame as missing."""

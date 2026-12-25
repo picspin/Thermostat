@@ -9,6 +9,12 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer
 from mvc.controllers.background_work import BackgroundCall
+from mvc.controllers.thermometry_controller import (
+    drift_exclude_mask_from_view,
+    drift_order_from_view,
+    fat_reference_from_view,
+)
+from mvc.models.cinema_model import drift_summary_timeout_ms
 from mvc.models.registration import (
     RegistrationConfig,
     body_part_from_view,
@@ -98,7 +104,12 @@ class AdvancedFeaturesController:
             original_temperature = self.view.original_temp_input.value()
             apply_gaussian = self.view.gaussian_filter_checkbox.isChecked()
             apply_b0_correction = self.view.b0_correction_checkbox.isChecked()
+            apply_drift_correction = self.view.drift_correction_checkbox.isChecked()
             apply_motion_correction = self.view.motion_correction_checkbox.isChecked()
+            drift_order = drift_order_from_view(self.view)
+            apply_fat_reference = fat_reference_from_view(self.view)
+            drift_exclude_mask = drift_exclude_mask_from_view(self.view)
+            echo_stacks = list(getattr(self.view, "sequence_echo_stacks", None) or [])
             
             if self._cinema_job is not None and self._cinema_job.running():
                 self.view.show_error("A temperature sequence is already running")
@@ -158,10 +169,15 @@ class AdvancedFeaturesController:
                     original_temperature,
                     apply_gaussian,
                     apply_b0_correction,
+                    apply_drift_correction,
                     apply_motion_correction=apply_motion_correction,
                     registrar=self.registrar,
                     registration_config=registration_config,
                     stop_event=self._cinema_stop,
+                    drift_order=drift_order,
+                    apply_fat_reference=apply_fat_reference,
+                    drift_exclude_mask=drift_exclude_mask,
+                    echo_stacks=echo_stacks,
                 )
 
             self._cinema_job.start(
@@ -293,6 +309,11 @@ class AdvancedFeaturesController:
         
         # Store the temperature sequence in the view for later use by thermostat
         self.view.temperature_sequence = temperature_sequence
+        summary = getattr(self.cinema_model, "drift_summary", "") or ""
+        if summary and hasattr(self.view, "update_status"):
+            self.view.update_status(
+                summary, timeout_ms=drift_summary_timeout_ms(summary)
+            )
         
         # Check if we have valid data
         if not temperature_sequence or all(t is None for t in temperature_sequence):

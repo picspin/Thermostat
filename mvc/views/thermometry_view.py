@@ -105,7 +105,7 @@ class ThermometryView(QMainWindow):
     # Define signals for UI events.  Real/imag frames arrive through the
     # baseline and sequence imports, not four single-file signals.
     load_b0_map_signal = pyqtSignal(str)
-    calculate_signal = pyqtSignal(float, bool, bool, bool)  # Added motion correction
+    calculate_signal = pyqtSignal(float, bool, bool, bool, bool)  # drift correction
     reset_signal = pyqtSignal()
     save_temperature_map_signal = pyqtSignal(str)
     save_temperature_data_signal = pyqtSignal(str)
@@ -145,6 +145,10 @@ class ThermometryView(QMainWindow):
         self.sequence_busy = False
         self.baseline_real_files = []
         self.baseline_imag_files = []
+        self.baseline_echo_stacks = []
+        self.sequence_echo_stacks = []
+        self.multi_echo = False
+        self.echo_times_ms = []
         self.import_role = "sequence"
         self.import_component_pair = None
         self.temperature_sequence = []
@@ -270,6 +274,53 @@ class ThermometryView(QMainWindow):
         
         self.b0_correction_checkbox = QCheckBox('Apply B0 Correction', self)
         options_layout.addWidget(self.b0_correction_checkbox)
+
+        self.drift_correction_checkbox = QCheckBox(
+            'Apply Background Drift Correction', self
+        )
+        self.drift_correction_checkbox.setToolTip(
+            'Fits a 1st or 2nd order polynomial on constant-temperature '
+            'tissue and subtracts it before the PRF conversion. '
+            'A drawn ROI is treated as the heated target and is left out '
+            'of the fit. With no ROI, the outer high-signal band is used '
+            '(peripheral tissue, or an edge water phantom that sits in '
+            'that band). This does not find a phantom by itself and does '
+            'not change the PRF formula.'
+        )
+        self.drift_correction_checkbox.toggled.connect(self._update_drift_order_enabled)
+        options_layout.addWidget(self.drift_correction_checkbox)
+
+        order_layout = QHBoxLayout()
+        order_layout.addWidget(QLabel('Drift polynomial order:', self))
+        self.drift_order_combo = QComboBox(self)
+        self.drift_order_combo.addItem('1 (linear)', 1)
+        self.drift_order_combo.addItem('2 (linear + quadratic)', 2)
+        self.drift_order_combo.setCurrentIndex(1)
+        self.drift_order_combo.setEnabled(False)
+        self.drift_order_combo.setToolTip(
+            'Spatial polynomial order for drift correction or the fat '
+            'internal reference. Enabled only when one of those options '
+            'is selected.'
+        )
+        order_layout.addWidget(self.drift_order_combo)
+        options_layout.addLayout(order_layout)
+
+        self.water_fat_checkbox = QCheckBox(
+            'Water–fat separation (fat internal reference)', self
+        )
+        self.water_fat_checkbox.setEnabled(False)
+        self.water_fat_checkbox.setToolTip(
+            'Available only after a multi-echo series is read. '
+            'Uses the fat chemical shift (−3.5 ppm) between echoes to '
+            'pick fat voxels, then subtracts a polynomial on those voxels. '
+            'A B0 offset of about 2.6 ppm can make water look like fat; '
+            'low-signal voxels are down-weighted, not removed. If the fat '
+            'is only on one side of the image, order 2 is lowered to 1. '
+            'This is not a Dixon image and not a QSM temperature. '
+            'Single-echo series keep this disabled.'
+        )
+        self.water_fat_checkbox.toggled.connect(self._update_drift_order_enabled)
+        options_layout.addWidget(self.water_fat_checkbox)
         
         # Motion correction checkbox - New feature
         self.motion_correction_checkbox = QCheckBox('Apply Motion Correction', self)
@@ -550,14 +601,34 @@ class ThermometryView(QMainWindow):
             original_temperature = self.original_temp_input.value()
             apply_gaussian = self.gaussian_filter_checkbox.isChecked()
             apply_b0_correction = self.b0_correction_checkbox.isChecked()
+            apply_drift_correction = self.drift_correction_checkbox.isChecked()
             apply_motion_correction = self.motion_correction_checkbox.isChecked()
-            self.calculate_signal.emit(original_temperature, apply_gaussian, apply_b0_correction, apply_motion_correction)
+            self.calculate_signal.emit(original_temperature, apply_gaussian, apply_b0_correction, apply_drift_correction, apply_motion_correction)
         except ValueError:
             self.show_error("Please enter a valid number for temperature.")
             
     def on_reset(self):
         self.reset_signal.emit()
         self.reset_ui()
+
+    def _update_drift_order_enabled(self, *_args):
+        drift = self.drift_correction_checkbox.isChecked()
+        fat = (
+            self.water_fat_checkbox.isEnabled()
+            and self.water_fat_checkbox.isChecked()
+        )
+        self.drift_order_combo.setEnabled(bool(drift or fat))
+
+    def set_multi_echo(self, echo_count, echo_times_ms):
+        """Enable water–fat calibration only after a multi-echo series is read."""
+
+        multi = int(echo_count) >= 2
+        self.multi_echo = multi
+        self.echo_times_ms = list(echo_times_ms or [])
+        self.water_fat_checkbox.setEnabled(multi)
+        if not multi:
+            self.water_fat_checkbox.setChecked(False)
+        self._update_drift_order_enabled()
 
     def _on_registration_site_changed(self, text):
         """Enable the coarse liver checkbox only for the abdomen site.
@@ -879,6 +950,12 @@ class ThermometryView(QMainWindow):
         self.original_temp_input.setValue(37.0)
         self.gaussian_filter_checkbox.setChecked(False)
         self.b0_correction_checkbox.setChecked(False)
+        self.drift_correction_checkbox.setChecked(False)
+        self.drift_order_combo.setCurrentIndex(1)
+        self.water_fat_checkbox.setChecked(False)
+        self.water_fat_checkbox.setEnabled(False)
+        self.drift_order_combo.setEnabled(False)
+        self.multi_echo = False
         self.motion_correction_checkbox.setChecked(False)
         # Drop any remembered abdomen check before the combo signal runs.
         self._coarse_liver_for_abdomen = None

@@ -393,6 +393,7 @@ def test_cinema_progress_stays_non_modal_and_keeps_cancel(monkeypatch):
     view.original_temp_input = _Spin()
     view.gaussian_filter_checkbox = _Checked(False)
     view.b0_correction_checkbox = _Checked(False)
+    view.drift_correction_checkbox = _Checked(False)
     view.motion_correction_checkbox = _Checked(False)
 
     controller = AdvancedFeaturesController.__new__(AdvancedFeaturesController)
@@ -494,6 +495,7 @@ def test_running_cinema_refuses_reload_and_recalculation(monkeypatch):
     view.original_temp_input = _Spin()
     view.gaussian_filter_checkbox = _Checked(False)
     view.b0_correction_checkbox = _Checked(False)
+    view.drift_correction_checkbox = _Checked(False)
     view.motion_correction_checkbox = _Checked(False)
     view.load_sequence_button = _Button()
     view.calc_button = _Button(enabled=False)
@@ -526,7 +528,7 @@ def test_running_cinema_refuses_reload_and_recalculation(monkeypatch):
     assert "already running" in view.errors[-1]
     assert "loading another sequence" in view.errors[-1]
 
-    thermo.begin_calculate_temperature(37.0, False, False, True)
+    thermo.begin_calculate_temperature(37.0, False, False, False, True)
     assert calculated == []
     assert "already running" in view.errors[-1]
     assert "calculating a temperature" in view.errors[-1]

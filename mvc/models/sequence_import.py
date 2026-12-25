@@ -11,6 +11,7 @@ module still refuses a missing clock instead of inventing equal spacing.
 
 import os
 import re
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -115,6 +116,12 @@ class ImportResult:
     notes: list = field(default_factory=list)
     # ``real_imaginary`` or ``magnitude_phase`` once a family is chosen.
     family: str = ""
+    # Aligned with ``real_sources``.  None for a single-echo frame, or a
+    # list of ``(te_ms, real_source, imag_source)`` including the primary
+    # echo when several echoes share that time and slice.
+    echo_stacks: list = field(default_factory=list)
+    echo_count: int = 1
+    echo_times_ms: list = field(default_factory=list)
 
 
 @dataclass
@@ -126,6 +133,9 @@ class _DicomItem:
     order: int
     image_type: str
     component: str
+    echo_time: object = None
+    echo_number: object = None
+    slice_key: object = None
 
 
 def import_sequences(paths, component_pair=None):
@@ -182,9 +192,20 @@ def import_sequences(paths, component_pair=None):
                 order=order,
                 image_type=image_type,
                 component=component,
+                echo_time=_echo_time(dataset),
+                echo_number=_echo_number(dataset),
+                slice_key=_slice_key(dataset),
             )
         )
-    real_paths, imag_paths, problems, notes, family = _dicom_sources(dicom_items)
+    (
+        real_paths,
+        imag_paths,
+        problems,
+        notes,
+        family,
+        echo_stacks,
+        echo_times,
+    ) = _dicom_sources(dicom_items)
     result.problems.extend(problems)
     result.notes.extend(notes)
     if family:
@@ -203,12 +224,377 @@ def import_sequences(paths, component_pair=None):
             "selected together. They were not combined into one time series. "
             "Import one source at a time."
         )
-        return _finish_import(result)
+        return _annotate_echoes(_finish_import(result))
     if not result.family and (nifti_real or nifti_imag):
         result.family = _nifti_family(nifti_real, nifti_imag, loose, component_pair)
     result.real_sources = nifti_real + real_paths
     result.imag_sources = nifti_imag + imag_paths
-    return _finish_import(result)
+    result.echo_stacks = [None] * len(nifti_real) + list(echo_stacks)
+    result.echo_times_ms = list(echo_times)
+    return _annotate_echoes(_finish_import(result))
+
+
+def _annotate_echoes(result):
+    """Record whether the imported frames are single-echo or multi-echo.
+
+    An empty import is left alone so this note is not promoted into a
+    hard problem.
+    """
+
+    if not result.real_sources and not result.imag_sources:
+        return result
+    target = len(result.real_sources)
+    if len(result.echo_stacks) != target:
+        padded = list(result.echo_stacks[:target])
+        if len(padded) < target:
+            padded.extend([None] * (target - len(padded)))
+        result.echo_stacks = padded
+    stacks = [stack for stack in result.echo_stacks if stack]
+    if not stacks:
+        result.echo_count = 1
+        already = any(
+            kind == "echo" and "not combined" in message
+            for kind, message in result.notes
+        )
+        if not already:
+            result.notes.append(
+                ("echo", "Single-echo series. Water–fat calibration is not available.")
+            )
+        return result
+    result.echo_count = max(len(stack) for stack in stacks)
+    shown = ", ".join(f"{te:g}" for te in result.echo_times_ms) or "unknown"
+    result.notes.append(
+        (
+            "echo",
+            f"Multi-echo series: {result.echo_count} echoes (TE {shown} ms). "
+            "Temperature uses the earliest echo number "
+            "(shortest TE when the echo number is absent). "
+            "Water–fat calibration can be selected. "
+            "Different echoes at the same time are not Cinema frames.",
+        )
+    )
+    return result
+
+
+def _echo_time(dataset):
+    if dataset is None:
+        return None
+    value = getattr(dataset, "EchoTime", None)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _echo_number(dataset):
+    value = getattr(dataset, "EchoNumbers", None)
+    if value is None:
+        value = getattr(dataset, "EchoNumber", None)
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (list, tuple)):
+            if not value:
+                return None
+            return int(value[0])
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slice_key(dataset):
+    if dataset is None:
+        return None
+    location = getattr(dataset, "SliceLocation", None)
+    if location is not None:
+        try:
+            return ("loc", round(float(location), 3))
+        except (TypeError, ValueError):
+            pass
+    position = getattr(dataset, "ImagePositionPatient", None)
+    if position is not None and len(position) >= 3:
+        try:
+            return ("pos", tuple(round(float(value), 2) for value in position))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _pair_from_items(real_item, imag_item):
+    return {
+        "real": real_item.path,
+        "imag": imag_item.path,
+        "time_key": real_item.sort_key,
+        "echo_time": real_item.echo_time,
+        "echo_number": real_item.echo_number,
+        "slice_key": real_item.slice_key,
+    }
+
+
+def _pair_from_loaded(real_frame, imag_frame):
+    header = getattr(real_frame, "dataset", None) or getattr(imag_frame, "dataset", None)
+    return {
+        "real": real_frame,
+        "imag": imag_frame,
+        "time_key": _dicom_sort_key(header) if header is not None else (2, 0.0),
+        "echo_time": _echo_time(header),
+        "echo_number": _echo_number(header),
+        "slice_key": _slice_key(header),
+    }
+
+
+# Echoes of one excitation are sometimes stamped a few tens of milliseconds
+# apart.  Clocks within this window, with different echo numbers and the
+# same slice, are one time point.  A repeated echo number starts the next
+# dynamic even inside the window, so a fast series is not folded together.
+_ECHO_GROUP_TOLERANCE_S = 1.0
+# A different echo number this close to a group that did collapse is a
+# near miss and is logged.  A later dynamic of an echo number already in
+# that group is a normal time point, even minutes later, and is not.
+_ECHO_ORPHAN_WARN_S = 10.0
+
+
+def _sources_from_pairs(pairs):
+    if not pairs:
+        return [], [], [], [], []
+    primaries, stacks, times, warnings = collapse_echo_pairs(pairs)
+    return (
+        [pair["real"] for pair in primaries],
+        [pair["imag"] for pair in primaries],
+        stacks,
+        times,
+        warnings,
+    )
+
+
+def _echo_identity(pair):
+    identity = pair.get("echo_number")
+    if identity is None:
+        identity = pair.get("echo_time")
+    return identity
+
+
+def _clock_seconds(pair):
+    """``(group, seconds)`` or None when the file has no usable clock.
+
+    Group 2 is the missing-clock bucket.  Those files are never merged by
+    tolerance, because every undated file would otherwise look simultaneous.
+    """
+
+    key = pair.get("time_key")
+    if not isinstance(key, tuple) or len(key) < 2 or key[0] == 2:
+        return None
+    try:
+        return (key[0], float(key[1]))
+    except (TypeError, ValueError):
+        return None
+
+
+def collapse_echo_pairs(pairs):
+    """Collapse same-slice echoes into one temperature frame.
+
+    A pair with no echo identity is never merged.  Clocks must match, or
+    differ by at most ``_ECHO_GROUP_TOLERANCE_S`` from the nearest echo
+    already in the group, and the slice must match.  The window is not
+    measured from the first echo only, so 0 / 0.9 / 1.8 s still collapses.
+    The same echo identity repeated in one group (the next dynamic, two
+    slices that cannot be told apart, or a duplicate file) is not merged.
+    The primary echo is the lowest EchoNumber, then the shortest TE.
+    Only groups still inside the time window are considered, so a long
+    single-echo series does not compare every frame with every earlier one.
+
+    Returns ``(primaries, stacks, echo_times_ms, warnings)``.  ``stacks[i]``
+    is None for a single-echo frame, or a list of ``(te_ms, real, imag)``
+    including the primary when that time point has several echoes.
+    """
+
+    groups = []
+    # Recent groups only, keyed by clock family and slice.  Pairs are
+    # already in time order, so a group whose latest echo is more than the
+    # tolerance behind the pair being considered cannot accept it.
+    open_groups = defaultdict(deque)
+    for pair in pairs:
+        identity = _echo_identity(pair)
+        clock = _clock_seconds(pair)
+        if identity is None or clock is None:
+            groups.append([pair])
+            continue
+        bucket = open_groups[(clock[0], pair.get("slice_key"))]
+        while bucket:
+            latest = _clock_seconds(bucket[0][-1])
+            if latest is not None and clock[1] - latest[1] <= _ECHO_GROUP_TOLERANCE_S:
+                break
+            bucket.popleft()
+        best = None
+        best_gap = None
+        for group in bucket:
+            gap = _echo_join_gap(group, pair, identity, clock)
+            if gap is None:
+                continue
+            if best is None or gap < best_gap:
+                best = group
+                best_gap = gap
+        if best is None:
+            created = [pair]
+            groups.append(created)
+            bucket.append(created)
+        else:
+            best.append(pair)
+
+    primaries = []
+    stacks = []
+    times = []
+    for group in groups:
+        if not _group_is_multi_echo(group):
+            for pair in group:
+                primaries.append(pair)
+                stacks.append(None)
+            continue
+        ordered = sorted(group, key=_echo_sort_key)
+        primaries.append(ordered[0])
+        stack = []
+        for pair in ordered:
+            te = pair.get("echo_time")
+            stack.append((te, pair["real"], pair["imag"]))
+            if te is not None and te not in times:
+                times.append(te)
+        stacks.append(stack)
+    return primaries, stacks, times, _echo_gap_warnings(groups)
+
+
+def _echo_join_gap(group, pair, identity, clock):
+    """Seconds from the nearest member, or None when the pair cannot join.
+
+    The closest group wins, so an echo is not attached to an older dynamic
+    that is still inside the one-second window.  Distance is to the nearest
+    echo already in the group, not only the first one.
+    """
+
+    if any(_echo_identity(member) == identity for member in group):
+        return None
+    if pair.get("slice_key") != group[0].get("slice_key"):
+        return None
+    best = None
+    for member in group:
+        anchor = _clock_seconds(member)
+        if anchor is None or anchor[0] != clock[0]:
+            continue
+        gap = abs(clock[1] - anchor[1])
+        if gap > _ECHO_GROUP_TOLERANCE_S:
+            continue
+        if best is None or gap < best:
+            best = gap
+    return best
+
+
+def _echo_gap_warnings(groups):
+    """Note echoes that stayed split because their clocks were too far apart.
+
+    A different echo number is a near miss only when it is farther than the
+    1 s collapse window and no farther than ``_ECHO_ORPHAN_WARN_S``.  That
+    applies both next to a group that did collapse and when nothing
+    collapsed.  Echoes minutes apart are separate frames and are not
+    warned about.  A later dynamic that repeats an echo number already in
+    a collapsed group is an ordinary time point.
+    """
+
+    by_slice = {}
+    for group in groups:
+        if not group:
+            continue
+        identities = []
+        times = []
+        clock_group = None
+        for pair in group:
+            identity = _echo_identity(pair)
+            clock = _clock_seconds(pair)
+            if identity is None or clock is None:
+                continue
+            identities.append(identity)
+            times.append(clock[1])
+            clock_group = clock[0]
+        if not identities:
+            continue
+        key = (clock_group, group[0].get("slice_key"))
+        by_slice.setdefault(key, []).append(
+            (
+                _group_is_multi_echo(group),
+                set(identities),
+                min(times),
+                max(times),
+            )
+        )
+    for items in by_slice.values():
+        multis = [item for item in items if item[0]]
+        solos = [item for item in items if not item[0]]
+        for _is_multi, multi_ids, start, end in multis:
+            for _solo, solo_ids, solo_start, solo_end in solos:
+                if solo_ids <= multi_ids:
+                    continue
+                gap = _gap_between_spans(start, end, solo_start, solo_end)
+                if gap <= _ECHO_ORPHAN_WARN_S:
+                    return [_echo_split_warning()]
+        if len({next(iter(item[1])) for item in solos}) < 2:
+            continue
+        ordered = sorted(solos, key=lambda item: item[2])
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous[1] == current[1]:
+                continue
+            gap = current[2] - previous[3]
+            if _ECHO_GROUP_TOLERANCE_S < gap <= _ECHO_ORPHAN_WARN_S:
+                return [_echo_split_warning()]
+    return []
+
+
+def _gap_between_spans(start, end, other_start, other_end):
+    """Seconds between two time spans.  Zero when they overlap."""
+
+    if other_end < start:
+        return start - other_end
+    if other_start > end:
+        return other_start - end
+    return 0.0
+
+
+def _echo_split_warning():
+    return (
+        "echo",
+        "Multi-echo files were not combined: AcquisitionTime differs "
+        f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s and at most "
+        f"{_ECHO_ORPHAN_WARN_S:g} s on the same slice. "
+        "They stay separate Cinema frames, and water–fat calibration "
+        "stays off until the echoes share a time point. "
+        "Echoes farther apart are left separate without this note.",
+    )
+
+
+def _group_is_multi_echo(group):
+    if len(group) < 2:
+        return False
+    identities = []
+    for pair in group:
+        identity = pair.get("echo_number")
+        if identity is None:
+            identity = pair.get("echo_time")
+        if identity is None:
+            return False
+        identities.append(identity)
+    if len(set(identities)) < 2:
+        return False
+    if len(identities) != len(set(identities)):
+        return False
+    return True
+
+
+def _echo_sort_key(pair):
+    number = pair.get("echo_number")
+    te = pair.get("echo_time")
+    return (
+        number if number is not None else 10**9,
+        te if te is not None else 10**9,
+    )
 
 
 def _finish_import(result):
@@ -576,13 +962,22 @@ def _dicom_sources(items):
                  "Did not use magnitude/phase: "
                  f"{names}.")
             )
-        return (
-            [item.path for item in _sort_items(reals)],
-            [item.path for item in _sort_items(imags)],
-            problems,
-            notes,
-            "real_imaginary" if (reals or imags) else "",
-        )
+        reals_sorted = _sort_items(reals)
+        imags_sorted = _sort_items(imags)
+        family = "real_imaginary" if (reals or imags) else ""
+        if len(reals_sorted) == len(imags_sorted):
+            pairs = [
+                _pair_from_items(reals_sorted[index], imags_sorted[index])
+                for index in range(len(reals_sorted))
+            ]
+            real_sources, imag_sources, stacks, times, warnings = _sources_from_pairs(pairs)
+            notes.extend(warnings)
+        else:
+            real_sources = [item.path for item in reals_sorted]
+            imag_sources = [item.path for item in imags_sorted]
+            stacks = [None] * len(real_sources)
+            times = []
+        return real_sources, imag_sources, problems, notes, family, stacks, times
     if phase_balanced or mags or phases:
         if reals or imags:
             names = ", ".join(item.filename for item in reals + imags)
@@ -595,8 +990,26 @@ def _dicom_sources(items):
         real_sources, imag_sources, problems = _magnitude_phase_sources(
             _sort_items(mags), _sort_items(phases), problems
         )
-        return real_sources, imag_sources, problems, notes, "magnitude_phase"
-    return [], [], problems, notes, ""
+        if len(real_sources) == len(imag_sources):
+            pairs = [
+                _pair_from_loaded(real_sources[index], imag_sources[index])
+                for index in range(len(real_sources))
+            ]
+            real_sources, imag_sources, stacks, times, warnings = _sources_from_pairs(pairs)
+            notes.extend(warnings)
+        else:
+            stacks = [None] * len(real_sources)
+            times = []
+        return (
+            real_sources,
+            imag_sources,
+            problems,
+            notes,
+            "magnitude_phase",
+            stacks,
+            times,
+        )
+    return [], [], problems, notes, "", [], []
 
 
 def _magnitude_phase_sources(mags, phases, problems):
