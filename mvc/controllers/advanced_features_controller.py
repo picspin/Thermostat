@@ -8,7 +8,15 @@ from PyQt5.QtWidgets import (
     QFileDialog, QProgressBar, QMessageBox, QWidget,
 )
 from PyQt5.QtCore import Qt, QTimer
+from mvc.controllers.app_phase import (
+    DialogStillOpen,
+    commit,
+    current_state,
+    dismiss_dialog,
+    refuse,
+)
 from mvc.controllers.background_work import BackgroundCall
+from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.registration import (
     RegistrationConfig,
     body_part_from_view,
@@ -22,6 +30,7 @@ from mvc.models.thermal_dose import (
     ThermalDoseError,
     calculate_cinema_cem43,
 )
+from mvc.views.log_level import LogLevel
 from mvc.views.thermal_dose_dialog import create_thermal_dose_dialog, roi_mask_from_points
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
@@ -71,6 +80,10 @@ class AdvancedFeaturesController:
     
     def generate_cinema(self):
         """Generate a temperature map movie from sequence data."""
+        # Only this call's successful CINEMA_STARTED may be finished here.
+        # allows(CINEMA_FINISHED) is also true for a Cinema that was already
+        # running, and an error before this call enters must not end that one.
+        entered = False
         try:
             # Check if we have sequence files from Load Sequence.
             real_files = getattr(self.view, "all_real_files", None) or []
@@ -100,16 +113,44 @@ class AdvancedFeaturesController:
             apply_b0_correction = self.view.b0_correction_checkbox.isChecked()
             apply_motion_correction = self.view.motion_correction_checkbox.isChecked()
             
-            if self._cinema_job is not None and self._cinema_job.running():
-                self.view.show_error("A temperature sequence is already running")
+            phase = current_state(self.view)
+            if (
+                (self._cinema_job is not None and self._cinema_job.running())
+                or not allows(phase, Event.CINEMA_STARTED)
+            ):
+                self.view.show_error(
+                    block_reason(phase, Action.CINEMA)
+                    or "A temperature sequence is already running"
+                )
                 return
 
             # The progress dialog is non-modal, so the old WindowModal lock
-            # no longer blocks the main window.  Refuse a second sequence
-            # load or a two-frame calculation until this worker finishes.
-            # Cancel still only drops frames that have not been stored.
-            self._set_sequence_busy(True)
+            # no longer blocks the main window.  The phase, not a button
+            # snapshot, refuses a second sequence load or a two-frame
+            # calculation until this worker finishes.  Cancel still only
+            # drops frames that have not been stored.  Do not start the
+            # worker unless the phase actually entered CINEMA_RUNNING.
+            # Set before commit so a later error in this call still finishes
+            # a Cinema that really started.  If the refresh itself raises,
+            # commit rolls the phase back and this except's CINEMA_FINISHED
+            # is a no-op; the rollback is what clears the stuck phase.
+            # Nothing between the allows() check above and commit re-enters.
+            entered = True
+            started = commit(self.view, Event.CINEMA_STARTED)
+            if not started.applied:
+                entered = False
+                self.view.show_error("A temperature sequence is already running")
+                return
 
+            # A previous close() may have left the dialog open.  Close that
+            # one before replacing the reference.  If it still will not
+            # close, keep it: assigning a new dialog would orphan it.
+            # First try logs.  A retry in the handler below stays quiet.
+            self._close_cinema_progress(log=True)
+            if getattr(self, "progress_dialog", None) is not None:
+                raise DialogStillOpen(
+                    "Could not close the previous Cinema progress dialog"
+                )
             # Create progress dialog.  The sequence itself runs on a worker,
             # so this dialog can paint and its Cancel button can be clicked.
             # Cancel stops before the next frame; it does not change a frame
@@ -142,7 +183,10 @@ class AdvancedFeaturesController:
             self.progress_dialog.show()
             
             # Calculate temperature maps for the sequence
-            self.view.update_status("Generating temperature map sequence...")
+            self.view.update_status(
+                "Generating temperature map sequence...",
+                level=LogLevel.DEBUG,
+            )
             self._cinema_stop = threading.Event()
             if self._cinema_job is None:
                 self._cinema_job = BackgroundCall()
@@ -172,42 +216,17 @@ class AdvancedFeaturesController:
             
         except Exception as e:
             import traceback
-            traceback.print_exc()
-            self._set_sequence_busy(False)
+            # The dialog-still-open error was already traced by that close.
+            # Any other failure is traced here, and its close is a first try.
+            retry = isinstance(e, DialogStillOpen)
+            if not retry:
+                traceback.print_exc()
+            # An error before this call entered Cinema must not finish a
+            # sequence that was already running.
+            if entered:
+                commit(self.view, Event.CINEMA_FINISHED)
+                self._close_cinema_progress(log=not retry)
             self.view.show_error(f"Error generating cinema: {str(e)}")
-            self._close_cinema_progress()
-
-    def _set_sequence_busy(self, busy):
-        """Block sequence reload and two-frame calculation while Cinema runs.
-
-        The enabled state of those buttons is restored afterwards, including
-        a Calculate button that motion correction had already disabled. A
-        button that motion correction re-enabled during Cinema is left enabled.
-        """
-        self.view.sequence_busy = bool(busy)
-        names = ("load_baseline_button", "load_sequence_button", "calc_button")
-        if busy:
-            saved = {}
-            for name in names:
-                button = getattr(self.view, name, None)
-                if button is None or not hasattr(button, "setEnabled"):
-                    continue
-                is_enabled = getattr(button, "isEnabled", None)
-                saved[name] = True if not callable(is_enabled) else bool(is_enabled())
-                button.setEnabled(False)
-            self._sequence_button_state = saved
-            return
-        for name, enabled in getattr(self, "_sequence_button_state", {}).items():
-            button = getattr(self.view, name, None)
-            if button is None or not hasattr(button, "setEnabled"):
-                continue
-            # Motion correction may re-enable Calculate while Cinema is still
-            # running. Do not write the busy-start snapshot back over that.
-            is_enabled = getattr(button, "isEnabled", None)
-            if callable(is_enabled) and bool(is_enabled()):
-                continue
-            button.setEnabled(enabled)
-        self._sequence_button_state = {}
 
     def _registration_config_for_run(self):
         """Config for this sequence.
@@ -260,21 +279,21 @@ class AdvancedFeaturesController:
         ``calculation_complete`` already opens the player when the model
         returns a list.  An early ``None`` does not emit that signal.
         """
-        self._set_sequence_busy(False)
+        commit(self.view, Event.CINEMA_FINISHED)
         if sequence is None:
             self._close_cinema_progress()
 
     def _cinema_failed(self, message):
-        self._set_sequence_busy(False)
-        self._close_cinema_progress()
+        commit(self.view, Event.CINEMA_FINISHED)
+        try:
+            self._close_cinema_progress()
+        except Exception:
+            import traceback
+            traceback.print_exc()
         self.view.show_error(f"Error generating cinema: {message}")
 
-    def _close_cinema_progress(self):
-        dialog = getattr(self, "progress_dialog", None)
-        if dialog is not None:
-            dialog.blockSignals(True)
-            dialog.close()
-            self.progress_dialog = None
+    def _close_cinema_progress(self, log=True):
+        return dismiss_dialog(self, "progress_dialog", log=log)
     
     def update_cinema_progress(self, current, total):
         """Update progress dialog."""
@@ -284,12 +303,9 @@ class AdvancedFeaturesController:
     
     def show_cinema_dialog(self, temperature_sequence):
         """Show cinema dialog with the calculated temperature sequence."""
-        # Close progress dialog if it exists.  Block signals so the window
-        # close is not treated as another cancel request.
-        if hasattr(self, 'progress_dialog') and self.progress_dialog:
-            self.progress_dialog.blockSignals(True)
-            self.progress_dialog.close()
-            self.progress_dialog = None
+        # Same close path as cancel and failure, including a dialog whose
+        # previous close() raised and is still referenced.
+        self._close_cinema_progress()
         
         # Store the temperature sequence in the view for later use by thermostat
         self.view.temperature_sequence = temperature_sequence
@@ -454,7 +470,10 @@ class AdvancedFeaturesController:
                 )
                 
                 if success:
-                    self.view.update_status(f"Video saved to {file_path}")
+                    self.view.update_status(
+                        f"Video saved to {file_path}",
+                        level=LogLevel.INFO,
+                    )
                 else:
                     self.view.show_error("Failed to save video")
         
@@ -538,6 +557,7 @@ class AdvancedFeaturesController:
         self.view.update_status(
             f"CEM43 calculated from AcquisitionTime. {self._dose_status(result)}",
             timeout_ms=0,
+            level=LogLevel.INFO,
         )
         try:
             dialog = create_thermal_dose_dialog(
@@ -596,7 +616,7 @@ class AdvancedFeaturesController:
         A real window gets a modal warning so the cinema player cannot cover
         it.  Tests that use a plain fake view only record the message.
         """
-        self.view.update_status(message, timeout_ms=0)
+        self.view.update_status(message, timeout_ms=0, level=LogLevel.WARNING)
         if isinstance(self.view, QWidget):
             QMessageBox.warning(self.view, "CEM43 thermal dose", message)
             return
@@ -611,7 +631,14 @@ class AdvancedFeaturesController:
         return "No valid voxels were accumulated."
     
     def generate_thermostat(self):
-        """Generate time-temperature curve for the selected ROI."""
+        """Generate time-temperature curve for the selected ROI.
+
+        Refused while Cinema is running.  The curve reads the sequence this
+        run is still filling; opening it mid-run would mix a previous
+        sequence with the one in progress.
+        """
+        if refuse(self.view, Action.THERMOSTAT):
+            return
         try:
             # Check if we have temperature sequence data
             if not hasattr(self.view, 'temperature_sequence') or not self.view.temperature_sequence:
@@ -630,7 +657,10 @@ class AdvancedFeaturesController:
                 return
                 
             # Calculate temperature curve for ROI
-            self.view.update_status("Calculating ROI temperature curve...")
+            self.view.update_status(
+                "Calculating ROI temperature curve...",
+                level=LogLevel.DEBUG,
+            )
             self.thermostat_model.calculate_roi_temperature_curve(
                 self.view.temperature_sequence,
                 self.view.roi_manager.mask
@@ -701,7 +731,10 @@ class AdvancedFeaturesController:
             if file_path:
                 success = self.thermostat_model.save_temperature_curve_data(file_path)
                 if success:
-                    self.view.update_status(f"Temperature curve data saved to {file_path}")
+                    self.view.update_status(
+                        f"Temperature curve data saved to {file_path}",
+                        level=LogLevel.INFO,
+                    )
                 else:
                     self.view.show_error("Failed to save temperature curve data")
         

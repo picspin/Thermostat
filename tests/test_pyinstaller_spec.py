@@ -158,7 +158,10 @@ def _assert_shared_analysis(recorded):
     assert len(exe) == 1
     scripts, kwargs = analysis[0][1], analysis[0][2]
     assert scripts == ([str(ROOT / "run.py")],)
-    assert kwargs["datas"] == [(str(ROOT / "icon.png"), ".")]
+    assert kwargs["datas"] == [
+        (str(ROOT / "icon.png"), "."),
+        (str(ROOT / "mvc" / "views" / "thermometry.qss"), "."),
+    ]
     assert kwargs["binaries"] == []
     assert kwargs["excludes"] == []
     exe_kwargs = exe[0][2]

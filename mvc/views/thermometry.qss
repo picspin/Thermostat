@@ -1,0 +1,58 @@
+/* Single stylesheet for the main window and its child dialogs.
+   Fonts are in points so Windows and macOS high-DPI scaling
+   (enabled before QApplication) keeps one readable size.
+   Do not add per-widget setStyleSheet calls. */
+
+QWidget {
+    font-size: 10pt;
+}
+
+QGroupBox {
+    font-size: 10pt;
+    margin-top: 10px;
+    padding-top: 12px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 8px;
+    padding: 0 4px;
+    font-weight: 600;
+}
+
+QPushButton {
+    font-size: 10pt;
+    min-height: 22px;
+    padding: 2px 8px;
+}
+
+QDoubleSpinBox,
+QComboBox,
+QLineEdit {
+    font-size: 10pt;
+    min-height: 22px;
+}
+
+QTextEdit,
+QListWidget,
+QLabel,
+QCheckBox,
+QStatusBar {
+    font-size: 10pt;
+}
+
+QLabel#loadHint,
+QLabel#dialogHint {
+    font-size: 9pt;
+    font-weight: normal;
+}
+
+QTextEdit#processingLog {
+    font-size: 9pt;
+    font-family: "Consolas", "Menlo", monospace;
+}
+
+QStatusBar {
+    font-size: 9pt;
+}

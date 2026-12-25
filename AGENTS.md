@@ -4,7 +4,7 @@
 
 ## 启动
 
-`mvc/main.py` 的 `main()` 组装对象并显示主窗口。仓库里用 `python run.py`（把仓库根放进 `sys.path` 再调用 `mvc.main.main`）。`icon.png` 留在仓库根：`ThermometryView` 用 `mvc/views/thermometry_view.py` 的 `../../icon.png` 找它，PyInstaller 的 `packaging/mr_thermometry.spec` 也用 `datas` 带上它。
+`mvc/main.py` 的 `main()` 组装对象并显示主窗口。仓库里用 `python run.py`（把仓库根放进 `sys.path` 再调用 `mvc.main.main`）。`main()` 在创建 `QApplication` 之前调用 `configure_high_dpi()`。`icon.png` 留在仓库根：`ThermometryView` 用 `mvc/views/thermometry_view.py` 的 `../../icon.png` 找它，PyInstaller 的 `packaging/mr_thermometry.spec` 也用 `datas` 带上它，并带上 `mvc/views/thermometry.qss`。
 
 `setup.py` 的 `mr_thermometry=mvc.main:main` 是 `console_scripts`，不打包 `icon.png`。用 pip 安装后再跑这个入口，窗口能开，但会打印 `Icon not found`。发布包不走这个入口。Windows 上 `console_scripts` 还会带一个控制台窗口；这里不改成 `gui_scripts`。
 
@@ -16,7 +16,7 @@
 
 `mvc/models/cinema_model.py` 算序列各帧的温度。只有勾选运动校正才配准，并且每一帧相对第一帧。它同时 import 了 `matplotlib.pyplot`、`matplotlib.animation` 和 `cv2`，用来把序列存成视频，不是纯数据层。`mvc/models/thermostat_model.py` 是 ROI 温度-时间曲线。
 
-`mvc/views/thermometry_view.py` 是主窗口，会发信号，但也持有序列文件列表和温度图，并 import 配准辅助函数。同文件里的 `ROIManager` 自己算 ROI mask。`mvc/views/thermal_dose_dialog.py` 是剂量窗口。
+`mvc/views/thermometry_view.py` 是主窗口，会发信号，但也持有序列文件列表和温度图，并 import 配准辅助函数。同文件里的 `ROIManager` 自己算 ROI mask。`mvc/views/thermal_dose_dialog.py` 是剂量窗口。左栏是 **1 Load**、**2 Process**、**3 Results**。窗宽窗位在图像上方。处理日志只看显式级别，不按消息里的关键词。样式只在 `mvc/views/thermometry.qss`。作者署名在 Help → About。File → Load 是唯一的加载菜单；Cinema 和 Thermostat 在 Tools。按钮能不能点仍只由相位刷新，不要另写一套 `setEnabled`。
 
 `mvc/controllers/advanced_features_controller.py` 决定何时跑 Cinema、CEM43 和 ROI 曲线，序列默认不配准，除非勾了运动校正。它也自己建对话框、用 matplotlib 画图，不是只发一个“开始计算”的信号。
 

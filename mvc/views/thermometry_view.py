@@ -4,21 +4,65 @@ from PyQt5.QtWidgets import (
     QHBoxLayout, QSplitter, QTextEdit, QStatusBar, QGroupBox,
     QFormLayout, QDoubleSpinBox, QPushButton, QMenu, QAction, QInputDialog,
     QDialog, QListWidget, QAbstractItemView, QDialogButtonBox,
-    QProgressBar, QSlider, QScrollArea, QSizePolicy, QFrame
+    QProgressBar, QSlider, QScrollArea, QSizePolicy, QFrame, QMessageBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QTimer
-from PyQt5.QtGui import QPainter, QPen, QColor, QCursor, QIcon
+from PyQt5.QtGui import QPainter, QPen, QColor, QCursor, QIcon, QTextCursor
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon
 import numpy as np
 import os
+import sys
 from datetime import datetime
+from mvc.controllers.app_phase import apply_button_tooltip
+from mvc.views.log_level import LogLevel
+from mvc.models.app_state import (
+    Action,
+    AppState,
+    Phase,
+    block_reason,
+    enabled_actions,
+)
 from mvc.models.registration import (
     coarse_liver_checkbox_transition,
     registration_site_from_label,
 )
+
+
+def stylesheet_path():
+    """QSS next to this file, or beside the frozen bundle."""
+    frozen_root = getattr(sys, "_MEIPASS", None)
+    if frozen_root:
+        return os.path.join(frozen_root, "thermometry.qss")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "thermometry.qss")
+
+
+def load_stylesheet():
+    """Read the QSS. A missing file prints a note and returns empty.
+
+    Same rule as the window icon: startup still opens. An empty sheet
+    leaves the platform style in place.
+    """
+    path = stylesheet_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        print(f"Stylesheet not found at: {path}")
+        return ""
+
+
+# The processing log keeps this many lines. Older lines are dropped.
+LOG_RECORD_LIMIT = 400
+
+
+def unify_layout(layout):
+    """One margin and gap on Windows and macOS. Fonts live in the QSS."""
+    layout.setContentsMargins(8, 8, 8, 8)
+    layout.setSpacing(6)
+
 
 class ROIManager:
     """Manages ROI drawing and stats calculation."""
@@ -140,9 +184,13 @@ class ThermometryView(QMainWindow):
         
         # Cinema uses the sequence lists.  Two-frame temperature prefers the
         # baseline lists when the user imported a separate reference.
+        # sequence_busy is derived from app_state (see the property).  It is
+        # not an instance attribute.
         self.all_real_files = []
         self.all_imag_files = []
-        self.sequence_busy = False
+        self.app_state = AppState()
+        self._frame_counts = None
+        self._gated_actions = {}
         self.baseline_real_files = []
         self.baseline_imag_files = []
         self.import_role = "sequence"
@@ -151,11 +199,98 @@ class ThermometryView(QMainWindow):
         
         self.setup_connections()
         self.create_menu_bar()
+        self.apply_app_state(self.app_state)
+
+    @property
+    def sequence_busy(self):
+        """True while Cinema is running.  Derived from the phase, not stored."""
+        return self.app_state.phase is Phase.CINEMA_RUNNING
+
+    def apply_app_state(self, state):
+        """Refresh gated controls from ``state``.
+
+        Load, Calculate, and Cinema are enabled only here.  Other controls
+        (window level, the coarse-liver checkbox) are not part of this phase.
+        A disabled control's tooltip says why, so the user does not have to
+        click it and read an error.
+        """
+        self.app_state = state
+        enabled = enabled_actions(state)
+        buttons = {
+            Action.LOAD_BASELINE: self.load_baseline_button,
+            Action.LOAD_SEQUENCE: self.load_sequence_button,
+            Action.LOAD_B0: self.load_b0_button,
+            Action.CALCULATE: self.calc_button,
+            Action.CINEMA: self.cinema_button,
+            Action.THERMOSTAT: self.thermostat_button,
+        }
+        for action, widget in buttons.items():
+            self._apply_gated_widget(widget, action, enabled)
+        for action, widgets in self._gated_actions.items():
+            for widget in widgets:
+                self._apply_gated_widget(widget, action, enabled)
+        self._render_sequence_next()
+
+    def _apply_gated_widget(self, widget, action, enabled):
+        widget.setEnabled(action in enabled)
+        if hasattr(widget, "setToolTip"):
+            apply_button_tooltip(widget, block_reason(self.app_state, action))
+
+    def _sequence_next_text(self):
+        """Hint under the sequence buttons, from the phase and frame counts.
+
+        Cinema does not snapshot the previous sentence.  Leaving Cinema
+        renders this again from the counts ``set_frame_counts`` stored.
+        """
+        # A half-built QWidget raises from getattr before __init__.  Tests
+        # that only need the label read the instance dict.
+        state = self.__dict__.get("app_state")
+        phase = getattr(state, "phase", None)
+        if phase is Phase.CINEMA_RUNNING:
+            return (
+                "A temperature sequence is already running. "
+                "Wait for it to finish or cancel it before loading another "
+                "sequence or calculating a temperature."
+            )
+        counts = getattr(self, "_frame_counts", None)
+        if not counts:
+            return "Next: Load Sequence, then Generate Cinema."
+        real_count, imag_count, _b0_count = counts
+        missing = []
+        if real_count <= 0:
+            missing.append("real")
+        if imag_count <= 0:
+            missing.append("imag")
+        if missing:
+            named = " and ".join(missing)
+            return (
+                f"Sequence loaded, but {named} frames are missing. "
+                "Generate Cinema needs both real and imaginary frames."
+            )
+        if real_count < 2 or imag_count < 2:
+            return (
+                "Sequence loaded. Next: Load Sequence with at least "
+                "2 real and 2 imaginary frames, then Generate Cinema."
+            )
+        return (
+            "Next: Generate Cinema. CEM43 is shown only if Apply Motion "
+            "Correction is checked; otherwise that window explains why "
+            "and does not show a dose. Then draw an ROI and Generate "
+            "Thermostat for the temperature curve."
+        )
+
+    def _render_sequence_next(self):
+        label = getattr(self, "sequence_next_label", None)
+        if label is None:
+            return
+        label.setText(self._sequence_next_text())
 
     def initUI(self):
         self.setWindowTitle('MR Thermometry GUI')
         self.setGeometry(100, 100, 1200, 800)
-        
+        self._log_records = []
+        self.setStyleSheet(load_stylesheet())
+
         # Create status bar for cursor position
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
@@ -165,96 +300,64 @@ class ThermometryView(QMainWindow):
         self.statusBar.addPermanentWidget(self.cursor_label)
         self.statusBar.addPermanentWidget(self.value_label)
         self.statusBar.addPermanentWidget(self.frame_count_label)
-        
+
         # --- Central Widget and Main Splitter ---
         central_widget = QWidget(self)
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
-        
-        # --- Create Left Panel (Controls) ---
+        unify_layout(main_layout)
+
+        # --- Left column: 1 Load, 2 Process, 3 Results ---
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
-        
-        # Two imports replace the four single-file real/imag buttons.
-        # Window level stays in its own group below this one.
-        dicom_group = QGroupBox("Two-frame temperature")
-        dicom_layout = QVBoxLayout()
-        two_frame_hint = QLabel(
-            "Load a baseline sequence and a sequence. Temperature compares "
-            "their first frames. B0 is optional."
-        )
-        two_frame_hint.setWordWrap(True)
-        dicom_layout.addWidget(two_frame_hint)
+        unify_layout(left_layout)
 
-        self.load_baseline_button = QPushButton('Load Baseline Sequence', self)
+        load_group = QGroupBox("1 Load", left_panel)
+        load_layout = QVBoxLayout()
+        unify_layout(load_layout)
+        load_hint = QLabel(
+            "Load Baseline Sequence is the reference frame. Load Sequence "
+            "is the series to compare or play: two-frame temperature uses "
+            "the first frame of each, and Cinema uses every sequence frame "
+            "with the first as the reference. A sequence loaded alone uses "
+            "its own first frame as the baseline. B0 is optional.",
+            load_group,
+        )
+        load_hint.setObjectName("loadHint")
+        load_hint.setWordWrap(True)
+        load_layout.addWidget(load_hint)
+
+        self.load_baseline_button = QPushButton('Load Baseline Sequence', load_group)
         self.load_baseline_button.setToolTip(
             'Reference series (the old first frame). DICOM folders, '
             'extensionless DICOM, and .nii/.nii.gz.'
         )
         self.load_baseline_button.clicked.connect(self.on_load_baseline)
-        dicom_layout.addWidget(self.load_baseline_button)
+        load_layout.addWidget(self.load_baseline_button)
 
-        self.load_sequence_button = QPushButton('Load Sequence', self)
+        self.load_sequence_button = QPushButton('Load Sequence', load_group)
         self.load_sequence_button.setToolTip(
             'Series to compare or play. Two-frame uses its first frame. '
             'Cinema and CEM43 use every frame in time order; the first is '
             'the reference. Same files as the baseline import.'
         )
         self.load_sequence_button.clicked.connect(self.on_load_sequence)
-        dicom_layout.addWidget(self.load_sequence_button)
+        load_layout.addWidget(self.load_sequence_button)
 
-        self.load_b0_button = QPushButton('Load B0 Map DICOM', self)
+        self.load_b0_button = QPushButton('Load B0 Map DICOM', load_group)
         self.load_b0_button.clicked.connect(self.on_load_b0_map)
-        dicom_layout.addWidget(self.load_b0_button)
-        
-        dicom_group.setLayout(dicom_layout)
-        left_layout.addWidget(dicom_group)
+        load_layout.addWidget(self.load_b0_button)
 
-        # Window level sits in its own group, just under the two-frame loads,
-        # so a short window does not fold these rows inside Processing Options.
-        window_group = QGroupBox("Window", left_panel)
-        window_layout = QVBoxLayout()
-        center_label = QLabel("Window Center (°C):", window_group)
-        center_label.setWordWrap(False)
-        self.window_center_input = QDoubleSpinBox(self)
-        self.window_center_input.setRange(-100, 100)
-        self.window_center_input.setValue(37.0)
-        self.window_center_input.setSingleStep(0.5)
-        self.window_center_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.window_center_input.setMinimumHeight(24)
-        self.window_center_input.valueChanged.connect(self.on_window_level_changed)
-        center_label.setBuddy(self.window_center_input)
-        window_layout.addWidget(center_label)
-        window_layout.addWidget(self.window_center_input)
+        load_group.setLayout(load_layout)
+        left_layout.addWidget(load_group)
 
-        width_label = QLabel("Window Width (°C):", window_group)
-        width_label.setWordWrap(False)
-        self.window_width_input = QDoubleSpinBox(self)
-        self.window_width_input.setRange(0.1, 100)
-        self.window_width_input.setValue(10.0)
-        self.window_width_input.setSingleStep(0.5)
-        self.window_width_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.window_width_input.setMinimumHeight(24)
-        self.window_width_input.valueChanged.connect(self.on_window_level_changed)
-        width_label.setBuddy(self.window_width_input)
-        window_layout.addWidget(width_label)
-        window_layout.addWidget(self.window_width_input)
+        process_group = QGroupBox("2 Process", left_panel)
+        process_layout = QVBoxLayout()
+        unify_layout(process_layout)
 
-        self.auto_window_button = QPushButton("Auto Window", self)
-        self.auto_window_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.auto_window_button.setMinimumHeight(28)
-        self.auto_window_button.clicked.connect(self.on_auto_window_level)
-        window_layout.addWidget(self.auto_window_button)
-        window_group.setLayout(window_layout)
-        left_layout.addWidget(window_group)
-        
-        # Processing Options Group
-        options_group = QGroupBox("Processing Options")
-        options_layout = QVBoxLayout()
-        
-        # Temperature Input
         temp_layout = QFormLayout()
-        self.original_temp_input = QDoubleSpinBox(self)
+        unify_layout(temp_layout)
+        self.original_temp_input = QDoubleSpinBox(process_group)
         self.original_temp_input.setRange(20, 45)
         self.original_temp_input.setValue(37.0)
         self.original_temp_input.setSingleStep(0.1)
@@ -262,30 +365,28 @@ class ThermometryView(QMainWindow):
         self.original_temp_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.original_temp_input.setMinimumHeight(24)
         temp_layout.addRow("Baseline Temperature (°C):", self.original_temp_input)
-        options_layout.addLayout(temp_layout)
-        
-        # Processing checkboxes
-        self.gaussian_filter_checkbox = QCheckBox('Apply Gaussian Filter', self)
-        options_layout.addWidget(self.gaussian_filter_checkbox)
-        
-        self.b0_correction_checkbox = QCheckBox('Apply B0 Correction', self)
-        options_layout.addWidget(self.b0_correction_checkbox)
-        
-        # Motion correction checkbox - New feature
-        self.motion_correction_checkbox = QCheckBox('Apply Motion Correction', self)
+        process_layout.addLayout(temp_layout)
+
+        self.gaussian_filter_checkbox = QCheckBox('Apply Gaussian Filter', process_group)
+        process_layout.addWidget(self.gaussian_filter_checkbox)
+
+        self.b0_correction_checkbox = QCheckBox('Apply B0 Correction', process_group)
+        process_layout.addWidget(self.b0_correction_checkbox)
+
+        self.motion_correction_checkbox = QCheckBox('Apply Motion Correction', process_group)
         self.motion_correction_checkbox.setToolTip(
             'Uses elastic registration with the 1st real image as reference. '
             'For a Cinema sequence, every later frame is registered to the first frame. '
             'The mask stays the Otsu tissue mask unless "Use coarse liver ROI" is also checked.'
         )
-        options_layout.addWidget(self.motion_correction_checkbox)
+        process_layout.addWidget(self.motion_correction_checkbox)
 
-        # Body part selection.  Default is "Abdomen" which keeps the existing
-        # liver_respiratory() preset.  Head and Joint switch to rigid-only,
-        # no 40 mm breathing grid, no coarse liver ROI.
+        # Default is Abdomen, which keeps liver_respiratory(). Head and
+        # Joint switch to rigid-only. This combo is not a phase gate.
         site_layout = QHBoxLayout()
-        site_layout.addWidget(QLabel("Body part:", self))
-        self.registration_site_combo = QComboBox(self)
+        unify_layout(site_layout)
+        site_layout.addWidget(QLabel("Body part:", process_group))
+        self.registration_site_combo = QComboBox(process_group)
         self.registration_site_combo.addItems(["Abdomen", "Head", "Joint"])
         self.registration_site_combo.setToolTip(
             'Abdomen: rigid + 40 mm B-spline (liver respiratory). '
@@ -297,12 +398,9 @@ class ThermometryView(QMainWindow):
         )
         site_layout.addWidget(self.registration_site_combo)
         site_layout.addStretch()
-        options_layout.addLayout(site_layout)
+        process_layout.addLayout(site_layout)
 
-        # Off by default.  Motion correction keeps the Otsu tissue mask
-        # until this is checked; checking it alone does not register.
-        # Only available when the body part is Abdomen.
-        self.coarse_liver_checkbox = QCheckBox('Use coarse liver ROI', self)
+        self.coarse_liver_checkbox = QCheckBox('Use coarse liver ROI', process_group)
         self.coarse_liver_checkbox.setToolTip(
             'Off by default. When motion correction is also on, the metric '
             'uses a coarse liver interior instead of the Otsu tissue mask: '
@@ -312,93 +410,78 @@ class ThermometryView(QMainWindow):
             'nothing unless motion correction is checked. '
             'Only available for Abdomen body part.'
         )
-        options_layout.addWidget(self.coarse_liver_checkbox)
-        # Abdomen check state saved while Head or Joint is selected.
+        process_layout.addWidget(self.coarse_liver_checkbox)
         self._coarse_liver_for_abdomen = None
-        
-        options_group.setLayout(options_layout)
-        left_layout.addWidget(options_group)
-        
-        # Calculation Button — first baseline frame against first sequence frame
-        self.calc_button = QPushButton('Calculate Temperature Change', self)
+
+        self.calc_button = QPushButton('Calculate Temperature Change', process_group)
         self.calc_button.setToolTip(
             'Two-frame temperature: first baseline frame versus first sequence frame.'
         )
         self.calc_button.clicked.connect(self.on_calculate)
-        left_layout.addWidget(self.calc_button)
+        process_layout.addWidget(self.calc_button)
 
-        # Sequence path.  Cinema, CEM43, and the ROI curve start here,
-        # not only from the Batch menu.
-        sequence_group = QGroupBox("Sequence")
-        sequence_layout = QVBoxLayout()
         self.sequence_next_label = QLabel(
-            "Next: Load Sequence, then Generate Cinema."
+            "Next: Load Sequence, then Generate Cinema.",
+            process_group,
         )
         self.sequence_next_label.setWordWrap(True)
-        sequence_layout.addWidget(self.sequence_next_label)
+        process_layout.addWidget(self.sequence_next_label)
 
-        self.cinema_button = QPushButton('Generate Cinema', self)
+        self.cinema_button = QPushButton('Generate Cinema', process_group)
         self.cinema_button.setToolTip(
             'Play back the loaded temperature sequence. CEM43 is shown '
             'afterwards only when Apply Motion Correction is checked.'
         )
-        sequence_layout.addWidget(self.cinema_button)
+        process_layout.addWidget(self.cinema_button)
 
-        self.thermostat_button = QPushButton('Generate Thermostat', self)
+        process_group.setLayout(process_layout)
+        left_layout.addWidget(process_group)
+
+        results_group = QGroupBox("3 Results", left_panel)
+        results_layout = QVBoxLayout()
+        unify_layout(results_layout)
+
+        self.roi_instructions = QLabel("Right-click and drag to draw ROI", results_group)
+        results_layout.addWidget(self.roi_instructions)
+
+        self.roi_results = QTextEdit()
+        self.roi_results.setReadOnly(True)
+        self.roi_results.setMaximumHeight(100)
+        results_layout.addWidget(self.roi_results)
+
+        roi_buttons_layout = QHBoxLayout()
+        unify_layout(roi_buttons_layout)
+        self.clear_roi_button = QPushButton("Clear ROI")
+        self.clear_roi_button.clicked.connect(self.on_clear_roi)
+        roi_buttons_layout.addWidget(self.clear_roi_button)
+
+        self.save_roi_button = QPushButton("Save ROI Stats")
+        self.save_roi_button.clicked.connect(self.on_save_roi_stats)
+        roi_buttons_layout.addWidget(self.save_roi_button)
+        results_layout.addLayout(roi_buttons_layout)
+
+        self.thermostat_button = QPushButton('Generate Thermostat', results_group)
         self.thermostat_button.setToolTip(
             'ROI temperature–time curve for the current ROI across the '
             'Cinema sequence. Draw the ROI on the main window first.'
         )
-        sequence_layout.addWidget(self.thermostat_button)
+        results_layout.addWidget(self.thermostat_button)
 
-        sequence_group.setLayout(sequence_layout)
-        left_layout.addWidget(sequence_group)
-        
-        # ROI Group
-        roi_group = QGroupBox("ROI Analysis")
-        roi_layout = QVBoxLayout()
-        
-        self.roi_instructions = QLabel("Right-click and drag to draw ROI")
-        roi_layout.addWidget(self.roi_instructions)
-        
-        self.roi_results = QTextEdit()
-        self.roi_results.setReadOnly(True)
-        self.roi_results.setMaximumHeight(100)
-        roi_layout.addWidget(self.roi_results)
-        
-        roi_buttons_layout = QHBoxLayout()
-        self.clear_roi_button = QPushButton("Clear ROI")
-        self.clear_roi_button.clicked.connect(self.on_clear_roi)
-        roi_buttons_layout.addWidget(self.clear_roi_button)
-        
-        self.save_roi_button = QPushButton("Save ROI Stats")
-        self.save_roi_button.clicked.connect(self.on_save_roi_stats)
-        roi_buttons_layout.addWidget(self.save_roi_button)
-        
-        roi_layout.addLayout(roi_buttons_layout)
-        roi_group.setLayout(roi_layout)
-        left_layout.addWidget(roi_group)
-        
-        # Save/Reset Group
-        actions_group = QGroupBox("Actions")
-        actions_layout = QVBoxLayout()
-        
-        self.save_button = QPushButton('Save Temperature Map')
+        self.save_button = QPushButton('Save Temperature Map', results_group)
         self.save_button.clicked.connect(self.on_save_temperature_map)
-        actions_layout.addWidget(self.save_button)
-        
-        self.save_data_button = QPushButton('Save Temperature Data')
-        self.save_data_button.clicked.connect(self.on_save_temperature_data)
-        actions_layout.addWidget(self.save_data_button)
-        
-        self.clear_button = QPushButton('Reset All')
-        self.clear_button.clicked.connect(self.on_reset)
-        actions_layout.addWidget(self.clear_button)
-        
-        actions_group.setLayout(actions_layout)
-        left_layout.addWidget(actions_group)
+        results_layout.addWidget(self.save_button)
 
-        # Add stretch to push everything up
+        self.save_data_button = QPushButton('Save Temperature Data', results_group)
+        self.save_data_button.clicked.connect(self.on_save_temperature_data)
+        results_layout.addWidget(self.save_data_button)
+
+        self.clear_button = QPushButton('Reset All', results_group)
+        self.clear_button.clicked.connect(self.on_reset)
+        results_layout.addWidget(self.clear_button)
+
+        results_group.setLayout(results_layout)
+        left_layout.addWidget(results_group)
+
         left_layout.addStretch()
 
         # Do not pre-set a minimum size on the inner panel. QScrollArea with
@@ -413,48 +496,100 @@ class ThermometryView(QMainWindow):
         left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         left_scroll.setWidget(left_panel)
         # Placeholder until _freeze_left_panel_minimum sizes the column to
-        # the widest row (the paired DICOM buttons). 340 is not wide enough
-        # for those rows, and a narrower viewport clips them.
+        # the widest row. 340 is not wide enough for the load buttons, and
+        # a narrower viewport clips them.
         left_scroll.setMinimumWidth(340)
         self.left_panel_scroll = left_scroll
-        
-        # --- Create Right Panel (Display) ---
+
+        # --- Right column: window/level above the image, then info and log ---
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
-        
-        # Display Area
+        unify_layout(right_layout)
+
         self.figure, self.ax = plt.subplots()
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setMinimumWidth(600)
-        
-        # Connect mouse events for ROI drawing and cursor tracking
+
         self.canvas.mpl_connect('button_press_event', self.on_canvas_press)
         self.canvas.mpl_connect('motion_notify_event', self.on_canvas_motion)
         self.canvas.mpl_connect('button_release_event', self.on_canvas_release)
-        
+
         self.toolbar = NavigationToolbar(self.canvas, self)
+
+        window_group = QGroupBox("Window", right_panel)
+        window_group.setObjectName("windowLevel")
+        window_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        window_layout = QHBoxLayout()
+        unify_layout(window_layout)
+        center_label = QLabel("Window Center (°C):", window_group)
+        center_label.setWordWrap(False)
+        self.window_center_input = QDoubleSpinBox(window_group)
+        self.window_center_input.setRange(-100, 100)
+        self.window_center_input.setValue(37.0)
+        self.window_center_input.setSingleStep(0.5)
+        self.window_center_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.window_center_input.setMinimumHeight(24)
+        self.window_center_input.valueChanged.connect(self.on_window_level_changed)
+        center_label.setBuddy(self.window_center_input)
+        width_label = QLabel("Window Width (°C):", window_group)
+        width_label.setWordWrap(False)
+        self.window_width_input = QDoubleSpinBox(window_group)
+        self.window_width_input.setRange(0.1, 100)
+        self.window_width_input.setValue(10.0)
+        self.window_width_input.setSingleStep(0.5)
+        self.window_width_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.window_width_input.setMinimumHeight(24)
+        self.window_width_input.valueChanged.connect(self.on_window_level_changed)
+        width_label.setBuddy(self.window_width_input)
+        self.auto_window_button = QPushButton("Auto Window", window_group)
+        self.auto_window_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.auto_window_button.setMinimumHeight(28)
+        self.auto_window_button.clicked.connect(self.on_auto_window_level)
+        window_layout.addWidget(center_label)
+        window_layout.addWidget(self.window_center_input, 1)
+        window_layout.addWidget(width_label)
+        window_layout.addWidget(self.window_width_input, 1)
+        window_layout.addWidget(self.auto_window_button)
+        window_group.setLayout(window_layout)
+
         right_layout.addWidget(self.toolbar)
-        right_layout.addWidget(self.canvas)
-        
-        # DICOM Header Info Text Area
+        right_layout.addWidget(window_group)
+        right_layout.addWidget(self.canvas, 1)
+
         self.dicom_info = QTextEdit()
         self.dicom_info.setReadOnly(True)
         self.dicom_info.setMaximumHeight(150)
         right_layout.addWidget(QLabel("DICOM Information:"))
         right_layout.addWidget(self.dicom_info)
 
-        # 添加日志显示区
+        log_header = QWidget(right_panel)
+        log_header_layout = QHBoxLayout(log_header)
+        log_header_layout.setContentsMargins(0, 0, 0, 0)
+        log_header_layout.setSpacing(6)
+        log_header_layout.addWidget(QLabel("Processing Log:", log_header))
+        self.log_level_combo = QComboBox(log_header)
+        self.log_level_combo.addItem("Debug", LogLevel.DEBUG)
+        self.log_level_combo.addItem("Info", LogLevel.INFO)
+        self.log_level_combo.addItem("Warning", LogLevel.WARNING)
+        self.log_level_combo.addItem("Error", LogLevel.ERROR)
+        self.log_level_combo.setCurrentIndex(1)
+        self.log_level_combo.setToolTip(
+            "Show log lines at this level or higher. "
+            "The log does not match words in the message."
+        )
+        self.log_level_combo.currentIndexChanged.connect(self._on_log_level_changed)
+        log_header_layout.addWidget(self.log_level_combo)
+        log_header_layout.addStretch()
+        self.log_header = log_header
+        right_layout.addWidget(log_header)
+
         self.log_area = QTextEdit()
+        self.log_area.setObjectName("processingLog")
         self.log_area.setReadOnly(True)
         self.log_area.setMaximumHeight(150)
-        self.log_area.setVisible(False)  # 默认隐藏，只在需要时显示
-        right_layout.addWidget(QLabel("Processing Log:"))
+        self.log_area.setVisible(False)
         right_layout.addWidget(self.log_area)
-        
-        # 创建垂直布局，用于包含分隔器和作者信息
-        main_vertical_layout = QVBoxLayout()
-        
-        # 添加分隔器
+
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(left_scroll)
         splitter.addWidget(right_panel)
@@ -463,18 +598,10 @@ class ThermometryView(QMainWindow):
         # setCollapsible is per index, so the right pane can still collapse.
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, True)
-        splitter.setSizes([340, 860])  # Set initial sizes
-        main_vertical_layout.addWidget(splitter)
-        
-        # 添加作者信息
-        author_label = QLabel("Authored by Xiaolei Zhu, zxl1412@gmail.com")
-        author_label.setAlignment(Qt.AlignCenter)  # 居中对齐
-        author_label.setStyleSheet("color: #666; font-size: 9pt;")  # 设置样式
-        main_vertical_layout.addWidget(author_label)
-        
-        # 将垂直布局添加到主布局
-        main_layout.addLayout(main_vertical_layout)
+        splitter.setSizes([340, 860])
+        main_layout.addWidget(splitter)
         self._freeze_left_panel_minimum()
+
 
     def _freeze_left_panel_minimum(self):
         """Floor the inner column so a short viewport scrolls instead of flattening rows.
@@ -535,6 +662,11 @@ class ThermometryView(QMainWindow):
         self._choose_sequence_import("sequence")
 
     def on_load_b0_map(self):
+        if Action.LOAD_B0 not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, Action.LOAD_B0)
+            if reason:
+                self.show_error(reason)
+            return
         file, _ = QFileDialog.getOpenFileName(
             self,
             "Select B0 Map DICOM",
@@ -556,8 +688,15 @@ class ThermometryView(QMainWindow):
             self.show_error("Please enter a valid number for temperature.")
             
     def on_reset(self):
+        if Action.RESET not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, Action.RESET)
+            if reason:
+                self.show_error(reason)
+            return
+        # The controller clears the model, resets the widgets once, and sets
+        # the status line.  A second reset_ui here replaced "All data reset"
+        # with "Ready" and cleared the canvas twice.
         self.reset_signal.emit()
-        self.reset_ui()
 
     def _on_registration_site_changed(self, text):
         """Enable the coarse liver checkbox only for the abdomen site.
@@ -668,7 +807,8 @@ class ThermometryView(QMainWindow):
             # Redraw canvas
             self.canvas.draw()
             
-            # Update status
+            # Status bar only. Window edits call this again, so it is not a
+            # log line. The controller records the calculation itself.
             mean_temp = np.mean(temperature_map)
             self.update_status(f"Temperature calculation complete. Mean temperature: {mean_temp:.2f}°C")
             
@@ -733,53 +873,187 @@ class ThermometryView(QMainWindow):
         if missing:
             text += " (missing: " + ", ".join(missing) + ")"
         self.frame_count_label.setText(f"Sequence: {text}")
-        next_label = getattr(self, "sequence_next_label", None)
-        if next_label is None:
-            return
-        if missing:
-            named = " and ".join(missing)
-            next_label.setText(
-                f"Sequence loaded, but {named} frames are missing. "
-                "Generate Cinema needs both real and imaginary frames."
-            )
-        elif real_count < 2 or imag_count < 2:
-            next_label.setText(
-                "Sequence loaded. Next: Load Sequence with at least "
-                "2 real and 2 imaginary frames, then Generate Cinema."
-            )
-        else:
-            next_label.setText(
-                "Next: Generate Cinema. CEM43 is shown only if Apply Motion "
-                "Correction is checked; otherwise that window explains why "
-                "and does not show a dose. Then draw an ROI and Generate "
-                "Thermostat for the temperature curve."
-            )
+        self._frame_counts = (real_count, imag_count, b0_count)
+        self._render_sequence_next()
         
-    def update_status(self, message, timeout_ms=5000):
-        """Update the status bar with a message.
+    def update_status(self, message, timeout_ms=5000, level=None):
+        """Update the status bar, and optionally the processing log.
 
         ``timeout_ms`` is how long the message stays visible.  ``0`` keeps it
         until the next status update, which is used for a registration warning
         that must not disappear behind "Temperature calculation complete".
+
+        ``level`` is ``None`` or a ``LogLevel`` constant. ``None`` stays on
+        the status bar only. The log does not inspect words inside
+        ``message``. A bad level raises before the status bar changes.
+        Progress is ``DEBUG``, finished loads, calculations, and saves are
+        ``INFO``, quality warnings are ``WARNING``. Errors go through
+        ``show_error``, which records ``ERROR`` without replacing the
+        status line.
         """
+        level = LogLevel.coerce(level)
         self.statusBar.showMessage(message, timeout_ms)
-        
-        # 如果是关于文件识别或加载的日志信息，添加到日志区域
-        if any(keyword in message for keyword in ['file', 'Found', 'Loaded', 'Warning', 'sorted', 'time']):
-            # 显示日志区域
-            self.log_area.setVisible(True)
-            
-            # 添加时间戳和消息到日志
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            log_message = f"[{timestamp}] {message}"
-            self.log_area.append(log_message)
-            
-            # 滚动到底部
-            scrollbar = self.log_area.verticalScrollBar()
+        if level is None:
+            return
+        self._record_log(level, message)
+
+    def _log_threshold(self):
+        combo = getattr(self, "log_level_combo", None)
+        if combo is None:
+            return LogLevel.INFO
+        data = combo.currentData()
+        if data is None:
+            return LogLevel.INFO
+        return LogLevel.coerce(data)
+
+    def _record_log(self, level, message):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        if getattr(self, "_log_records", None) is None:
+            self._log_records = []
+        self._log_records.append((int(level), timestamp, message))
+        dropped = []
+        while len(self._log_records) > LOG_RECORD_LIMIT:
+            dropped.append(self._log_records.pop(0))
+        area = getattr(self, "log_area", None)
+        if area is None:
+            return
+        threshold = self._log_threshold()
+        # Drop only lines the pane was showing, from the top, and keep a
+        # selection that sat in a line we kept. A full rewrite jumps the
+        # cursor to the end on every later line once the cap stays full.
+        for old_level, old_timestamp, old_message in dropped:
+            if old_level >= threshold:
+                self._drop_rendered_prefix(
+                    self._format_log_line(old_level, old_timestamp, old_message)
+                )
+        if level < threshold:
+            return
+        self._append_log_line(self._format_log_line(level, timestamp, message))
+
+    def _append_log_line(self, line):
+        """Add one visible line without wiping a selection in the middle."""
+        area = self.log_area
+        cursor = area.textCursor()
+        position = cursor.position()
+        anchor = cursor.anchor()
+        end_pos = max(0, area.document().characterCount() - 1)
+        follow_end = position == anchor == end_pos
+        writer = QTextCursor(area.document())
+        writer.movePosition(QTextCursor.End)
+        if area.toPlainText():
+            writer.insertText("\n" + line)
+        else:
+            writer.insertText(line)
+        if follow_end:
+            area.moveCursor(QTextCursor.End)
+            scrollbar = area.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
-        
+        else:
+            restored = area.textCursor()
+            restored.setPosition(min(anchor, position))
+            restored.setPosition(max(anchor, position), QTextCursor.KeepAnchor)
+            area.setTextCursor(restored)
+        area.setVisible(True)
+
+    def _format_log_line(self, level, timestamp, message):
+        return f"[{timestamp}] {LogLevel.name(level)}: {message}"
+
+    def _drop_rendered_prefix(self, rendered):
+        """Remove one whole log record, including any newlines inside it.
+
+        A record such as an error with several problem lines is one entry.
+        Cutting at the first newline would leave the rest of that record
+        in the pane after ``_log_records`` has already forgotten it.
+
+        A selection that stays inside a record we kept is shifted by the
+        same number of characters. A selection that crossed into the
+        dropped record collapses to a caret at the end that was kept, so
+        it does not grow to cover the start of the next record.
+        """
+        area = self.log_area
+        plain = area.toPlainText()
+        if not plain:
+            return
+        if not plain.startswith(rendered):
+            self._refresh_log()
+            return
+        remove = len(rendered)
+        if len(plain) > remove and plain[remove] == "\n":
+            remove += 1
+        cursor = area.textCursor()
+        anchor = cursor.anchor()
+        position = cursor.position()
+        writer = QTextCursor(area.document())
+        writer.setPosition(0)
+        writer.setPosition(remove, QTextCursor.KeepAnchor)
+        writer.removeSelectedText()
+
+        def kept(pos):
+            if pos >= remove:
+                return pos - remove
+            return None
+
+        start = kept(min(anchor, position))
+        end = kept(max(anchor, position))
+        if start is None and end is None:
+            start = end = 0
+        elif start is None:
+            start = end
+        elif end is None:
+            end = start
+        restored = area.textCursor()
+        restored.setPosition(start)
+        restored.setPosition(end, QTextCursor.KeepAnchor)
+        area.setTextCursor(restored)
+        if not area.toPlainText():
+            area.setVisible(False)
+
+    def _refresh_log(self):
+        """Rebuild the pane after the filter changes or old lines are dropped."""
+        area = getattr(self, "log_area", None)
+        if area is None:
+            return
+        threshold = self._log_threshold()
+        lines = [
+            f"[{timestamp}] {LogLevel.name(level)}: {message}"
+            for level, timestamp, message in self._log_records
+            if level >= threshold
+        ]
+        area.setVisible(bool(lines))
+        area.setPlainText("\n".join(lines))
+        if lines:
+            area.moveCursor(QTextCursor.End)
+            scrollbar = area.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _clear_log(self):
+        self._log_records = []
+        area = getattr(self, "log_area", None)
+        if area is None:
+            return
+        area.clear()
+        area.setVisible(False)
+
+    def _on_log_level_changed(self, _index=None):
+        self._refresh_log()
+
+    def show_about(self):
+        """Author credit lives here, not on the main window."""
+        QMessageBox.about(
+            self,
+            "About MR Thermometry",
+            "MR Thermometry\n\n"
+            "Authored by Xiaolei Zhu, zxl1412@gmail.com\n\n"
+            "Not a treatment endpoint.",
+        )
+
     def show_error(self, message):
-        """Show an error message."""
+        """Show an error message and keep it in the log at ERROR.
+
+        The status bar is left alone so a pinned warning is not replaced
+        by the dialog text.
+        """
+        self._record_log(LogLevel.ERROR, message)
         error_dialog = QErrorMessage(self)
         error_dialog.showMessage(message)
         
@@ -802,33 +1076,15 @@ class ThermometryView(QMainWindow):
         load_menu.addAction(load_sequence_action)
         load_menu.addAction(load_b0_action)
 
-        # 创建独立的Batch菜单
-        batch_menu = menubar.addMenu('Batch')
-        batch_baseline_action = QAction('Load Baseline Sequence', self)
-        batch_baseline_action.setToolTip(
-            'Same as Load Baseline Sequence on the main window.'
-        )
-        batch_baseline_action.triggered.connect(self.on_load_baseline)
-        batch_menu.addAction(batch_baseline_action)
-        load_folders_action = QAction('Load Sequence', self)
-        load_folders_action.setToolTip(
-            'Same as Load Sequence on the main window.'
-        )
-        load_folders_action.triggered.connect(self.on_load_sequence)
-        batch_menu.addAction(load_folders_action)
-        
-        # 添加Cinema功能
+        # Cinema and Thermostat are not a second Load menu. File → Load is
+        # the only load entry; these two live under Tools.
         cinema_action = QAction('Cinema', self)
         cinema_action.triggered.connect(self.on_cinema)
         cinema_action.setToolTip('Generate temperature map sequence movie')
-        batch_menu.addAction(cinema_action)
-        
-        # 添加Thermostat功能
         thermostat_action = QAction('Thermostat', self)
         thermostat_action.triggered.connect(self.on_thermostat)
         thermostat_action.setToolTip('Generate time-temperature curve for ROI')
-        batch_menu.addAction(thermostat_action)
-        
+
         save_menu = file_menu.addMenu('Save')
         save_img_action = QAction('Save Temperature Map', self)
         save_img_action.triggered.connect(self.on_save_temperature_map)
@@ -848,7 +1104,10 @@ class ThermometryView(QMainWindow):
         
         # Tools Menu
         tools_menu = menubar.addMenu('Tools')
-        
+        tools_menu.addAction(cinema_action)
+        tools_menu.addAction(thermostat_action)
+        tools_menu.addSeparator()
+
         roi_action = QAction('Draw ROI', self)
         roi_action.triggered.connect(lambda: self.roi_instructions.setText("Right-click and drag to draw ROI"))
         tools_menu.addAction(roi_action)
@@ -873,6 +1132,22 @@ class ThermometryView(QMainWindow):
         reset_action = QAction('Reset All', self)
         reset_action.triggered.connect(self.on_reset)
         tools_menu.addAction(reset_action)
+
+        help_menu = menubar.addMenu('Help')
+        about_action = QAction('About', self)
+        about_action.triggered.connect(self.show_about)
+        help_menu.addAction(about_action)
+
+        # One menu widget per action. Enablement still comes from the phase
+        # in apply_app_state; this dict is only the list of widgets to refresh.
+        self._gated_actions = {
+            Action.LOAD_BASELINE: [load_baseline_action],
+            Action.LOAD_SEQUENCE: [load_sequence_action],
+            Action.LOAD_B0: [load_b0_action],
+            Action.CINEMA: [cinema_action],
+            Action.THERMOSTAT: [thermostat_action],
+            Action.RESET: [reset_action],
+        }
 
     def reset_ui(self):
         """Reset the UI elements."""
@@ -913,8 +1188,9 @@ class ThermometryView(QMainWindow):
         # clears the two-frame images, not the loaded sequence paths.
         self.cursor_label.setText("Position: N/A")
         self.value_label.setText("Value: N/A")
-        
-        # Update status
+        # Drop the previous study's log. The controller then records
+        # "All data reset" at INFO, so the pane matches the status line.
+        self._clear_log()
         self.update_status("Ready")
 
     def on_save_roi_mask(self):
@@ -926,7 +1202,7 @@ class ThermometryView(QMainWindow):
         name, ok = QInputDialog.getText(self, "Save ROI", "Enter ROI name:")
         if ok and name:
             self.save_roi_mask_signal.emit(name, self.roi_manager.roi_points)
-            self.update_status(f"ROI saved as '{name}'")
+            self.update_status(f"ROI saved as '{name}'", level=LogLevel.INFO)
     
     def on_load_roi_mask(self):
         """Load a saved ROI mask."""
@@ -951,11 +1227,13 @@ class ThermometryView(QMainWindow):
 
     def _choose_sequence_import(self, role):
         """Pick files or folders for the baseline or the sequence."""
-        if self.sequence_busy:
-            self.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before loading another sequence."
-            )
+        action = (
+            Action.LOAD_BASELINE if role == "baseline" else Action.LOAD_SEQUENCE
+        )
+        if action not in enabled_actions(self.app_state):
+            reason = block_reason(self.app_state, action)
+            if reason:
+                self.show_error(reason)
             return
         title = (
             "Select baseline sequence"
@@ -970,7 +1248,8 @@ class ThermometryView(QMainWindow):
                 self.import_component_pair = dialog.component_pair()
                 self.batch_load_dicom_signal.emit(selected_folders)
                 self.update_status(
-                    f"Scanning {len(selected_folders)} path(s) for DICOM and NIfTI..."
+                    f"Scanning {len(selected_folders)} path(s) for DICOM and NIfTI...",
+                    level=LogLevel.DEBUG,
                 )
             else:
                 self.show_error("No folders or files selected")
@@ -998,7 +1277,10 @@ class ThermometryView(QMainWindow):
             
             # Update display
             self.update_temperature_display(self.temperature_map)
-            self.update_status(f"Auto window: Center={window_center:.1f}°C, Width={window_width:.1f}°C")
+            self.update_status(
+                f"Auto window: Center={window_center:.1f}°C, Width={window_width:.1f}°C",
+                level=LogLevel.DEBUG,
+            )
         else:
             self.show_error("No temperature map available")
 
@@ -1059,23 +1341,22 @@ class FolderSelectionDialog(QDialog):
         self.setMinimumHeight(500)
         
         layout = QVBoxLayout()
-        
-        # 添加说明标签
-        instructions_layout = QVBoxLayout()
-        label1 = QLabel("1. Click 'Add Folder' or 'Add Files' (.dcm, extensionless DICOM, .nii, .nii.gz)")
-        label2 = QLabel("2. Hold Ctrl key to select multiple paths in the list")
-        label3 = QLabel("3. Click 'OK' to import the selected paths")
-        label4 = QLabel("Folders are scanned recursively. A missing .dcm suffix is still read.")
-        
-        # 使说明文本更加突出
-        for label in [label1, label2, label3, label4]:
-            label.setStyleSheet("font-weight: bold; color: #0066cc;")
-        
-        instructions_layout.addWidget(label1)
-        instructions_layout.addWidget(label2)
-        instructions_layout.addWidget(label3)
-        instructions_layout.addWidget(label4)
-        layout.addLayout(instructions_layout)
+        unify_layout(layout)
+
+        hint = QLabel(
+            "Add Folder or Add Files (.dcm, extensionless DICOM, .nii, "
+            ".nii.gz). Hold Ctrl to select multiple paths, then OK. "
+            "Folders are scanned recursively."
+        )
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        hint.setToolTip(
+            "Add Folder or Add Files (.dcm, extensionless DICOM, .nii, "
+            ".nii.gz). Hold Ctrl to select multiple paths. OK imports the "
+            "selection. Folders are scanned recursively; a missing .dcm "
+            "suffix is still read."
+        )
+        layout.addWidget(hint)
 
         self.component_combo = QComboBox(self)
         self.component_combo.addItem("Auto (DICOM tags or filename)", None)

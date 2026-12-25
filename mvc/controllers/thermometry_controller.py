@@ -1,8 +1,17 @@
 import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QProgressDialog, QWidget
+from mvc.controllers.app_phase import (
+    DialogStillOpen,
+    commit,
+    current_state,
+    dismiss_dialog,
+    refuse,
+)
 from mvc.controllers.background_work import BackgroundCall
+from mvc.models.app_state import Action, Event, allows, block_reason
 from mvc.models.sequence_import import import_sequences
+from mvc.views.log_level import LogLevel
 from mvc.models.registration import (
     SimpleITKRegistrar,
     body_part_from_view,
@@ -77,7 +86,10 @@ class ThermometryController:
         """Handle loading the 1st real DICOM file."""
         success = self.model.load_real1_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 1st real DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 1st real DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 1st real DICOM file")
@@ -87,7 +99,10 @@ class ThermometryController:
         """Handle loading the 1st imaginary DICOM file."""
         success = self.model.load_imag1_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 1st imaginary DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 1st imaginary DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 1st imaginary DICOM file")
@@ -97,7 +112,10 @@ class ThermometryController:
         """Handle loading the 2nd real DICOM file."""
         success = self.model.load_real2_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 2nd real DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 2nd real DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 2nd real DICOM file")
@@ -107,17 +125,30 @@ class ThermometryController:
         """Handle loading the 2nd imaginary DICOM file."""
         success = self.model.load_imag2_dicom(file_path)
         if success:
-            self.view.update_status(f"Loaded 2nd imaginary DICOM from: {file_path}")
+            self.view.update_status(
+                f"Loaded 2nd imaginary DICOM from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load 2nd imaginary DICOM file")
         return success
         
     def load_b0_map(self, file_path):
-        """Handle loading the B0 map DICOM file."""
+        """Handle loading the B0 map DICOM file.
+
+        Refused while Cinema, motion correction, or a calculation is running.
+        Cinema reads this map frame by frame; a mid-run load would change the
+        numbers for later frames only.
+        """
+        if refuse(self.view, Action.LOAD_B0):
+            return
         success = self.model.load_b0_map(file_path)
         if success:
-            self.view.update_status(f"Loaded B0 map from: {file_path}")
+            self.view.update_status(
+                f"Loaded B0 map from: {file_path}",
+                level=LogLevel.INFO,
+            )
             self.view.update_dicom_info(self.model.dicom_header_info)
         else:
             self.view.show_error("Failed to load B0 map DICOM file")
@@ -134,7 +165,10 @@ class ThermometryController:
             self.view.show_error("Missing required images for motion correction")
             return False
 
-        self.view.update_status("Applying motion correction...")
+        self.view.update_status(
+            "Applying motion correction...",
+            level=LogLevel.DEBUG,
+        )
         try:
             result = self.registrar.register_complex(
                 fixed_real=self.model.real1,
@@ -191,11 +225,18 @@ class ThermometryController:
         registration that the user did not cancel uses the same accept and
         fallback rules as ``calculate_temperature``.
         """
-        if self.view.sequence_busy:
-            self.view.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before calculating a temperature."
-            )
+        # Phase is the gate, and it is checked before the missing-data
+        # report.  sequence_busy alone missed a synchronous calculation
+        # started while motion was still running.  The job check below still
+        # matters after cancel: the phase has already left MOTION_RUNNING,
+        # but the worker thread has not exited, and its late callback is
+        # ignored by generation.
+        start = (
+            Event.MOTION_STARTED if apply_motion_correction else Event.CALC_STARTED
+        )
+        if not allows(current_state(self.view), start):
+            if not refuse(self.view, Action.CALCULATE):
+                self.view.show_error("This action is not available right now.")
             return
         missing = (
             self.model.real1 is None
@@ -209,12 +250,22 @@ class ThermometryController:
             )
             return
         if not apply_motion_correction:
-            self.calculate_temperature(
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                False,
-            )
+            started = commit(self.view, Event.CALC_STARTED)
+            if not started.applied:
+                return
+            ok = False
+            try:
+                ok = bool(self.calculate_temperature(
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    False,
+                ))
+            finally:
+                commit(
+                    self.view,
+                    Event.CALC_FINISHED if ok else Event.CALC_FAILED,
+                )
             return
         self._ensure_motion_job()
         if self._motion_job.running():
@@ -242,31 +293,57 @@ class ThermometryController:
                 spacing_mm=spacing_mm,
             )
 
-        self.view.update_status("Applying motion correction...")
-        self._set_wait_cursor()
-        self._set_calc_button_enabled(False)
-        self._show_motion_dialog()
-        self._motion_job.start(
-            work,
-            lambda result: self._finish_background_registration(
-                result,
-                None,
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                snapshot,
-                generation,
-            ),
-            lambda message: self._finish_background_registration(
-                None,
-                message,
-                original_temperature,
-                apply_gaussian,
-                apply_b0_correction,
-                snapshot,
-                generation,
-            ),
+        self.view.update_status(
+            "Applying motion correction...",
+            level=LogLevel.DEBUG,
         )
+        self._set_wait_cursor()
+        started = commit(self.view, Event.MOTION_STARTED)
+        if not started.applied:
+            self._restore_cursor()
+            return
+        try:
+            self._show_motion_dialog()
+            self._motion_job.start(
+                work,
+                lambda result: self._finish_background_registration(
+                    result,
+                    None,
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    snapshot,
+                    generation,
+                ),
+                lambda message: self._finish_background_registration(
+                    None,
+                    message,
+                    original_temperature,
+                    apply_gaussian,
+                    apply_b0_correction,
+                    snapshot,
+                    generation,
+                ),
+            )
+        except Exception as exc:
+            # The phase was already MOTION_RUNNING.  Roll it back even if
+            # closing the dialog raises, or Calculate stays disabled.
+            # A close error must not swallow the message about the start.
+            # One trace for the start failure.  The close retry must not
+            # print the same close() error again.
+            import traceback
+            # The dialog-still-open error was already traced by that close.
+            # Any other failure is traced here, and its close is a first try.
+            retry = isinstance(exc, DialogStillOpen)
+            if not retry:
+                traceback.print_exc()
+            self._close_motion_dialog(log=not retry)
+            try:
+                self._restore_cursor()
+            except Exception:
+                traceback.print_exc()
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+            self.view.show_error(f"Error starting motion correction: {exc}")
 
     def _registration_config_for_run(self):
         """Config for this correction.  The stored preset is not mutated.
@@ -286,11 +363,13 @@ class ThermometryController:
 
         This path stays synchronous.  Direct callers and tests use it, and the
         registration parameters are the same ones the background path uses.
+        It does not consult the phase.  The GUI gate is
+        ``begin_calculate_temperature``.
         """
         # Check if we have all required data
         if self.model.real1 is None or self.model.imag1 is None or self.model.real2 is None or self.model.imag2 is None:
             self.view.show_error("Missing required DICOM data. Please load all required DICOM files.")
-            return
+            return False
             
         # Apply motion correction if requested.  A failed correction is
         # reported but the temperature calculation continues on the original
@@ -303,7 +382,7 @@ class ThermometryController:
             else:
                 use_registration = True
         
-        self._show_temperature_result(
+        return self._show_temperature_result(
             original_temperature,
             apply_gaussian,
             apply_b0_correction,
@@ -333,11 +412,16 @@ class ThermometryController:
                 self.view.update_status(
                     "Temperature calculation complete. " + warning,
                     timeout_ms=0,
+                    level=LogLevel.WARNING,
                 )
             else:
-                self.view.update_status("Temperature calculation complete")
+                self.view.update_status(
+                    "Temperature calculation complete",
+                    level=LogLevel.INFO,
+                )
         else:
             self.view.show_error("Temperature calculation failed")
+        return bool(success)
 
     def _finish_background_registration(
         self,
@@ -357,32 +441,50 @@ class ThermometryController:
         """
         if generation != getattr(self, "_motion_generation", None):
             return
-        self._close_motion_dialog()
-        self._restore_cursor()
-        self._set_calc_button_enabled(True)
-        if self._motion_cancelled:
-            self.view.update_status("Motion correction cancelled")
-            return
-        if snapshot != self._image_snapshot():
-            self.view.show_error(
-                "Images changed during motion correction. The correction was discarded."
-            )
-            return
-        if error_message is not None:
-            self.model.registration_result = None
-            self.view.show_error(f"Error in motion correction: {error_message}")
-            self.view.show_error("Motion correction failed. Proceeding without it.")
-            use_registration = False
-        else:
-            use_registration = self._accept_registration(result)
-            if not use_registration:
+        # Settle even when closing the dialog, accepting the warp, or
+        # drawing the map raises.  The old button write happened before
+        # that display; leaving it until after stuck Calculate in
+        # MOTION_RUNNING for the rest of the session.
+        produced = False
+        try:
+            try:
+                self._close_motion_dialog()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            try:
+                self._restore_cursor()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            if self._motion_cancelled:
+                self.view.update_status(
+                    "Motion correction cancelled",
+                    level=LogLevel.INFO,
+                )
+                return
+            if snapshot != self._image_snapshot():
+                self.view.show_error(
+                    "Images changed during motion correction. The correction was discarded."
+                )
+                return
+            if error_message is not None:
+                self.model.registration_result = None
+                self.view.show_error(f"Error in motion correction: {error_message}")
                 self.view.show_error("Motion correction failed. Proceeding without it.")
-        self._show_temperature_result(
-            original_temperature,
-            apply_gaussian,
-            apply_b0_correction,
-            use_registration,
-        )
+                use_registration = False
+            else:
+                use_registration = self._accept_registration(result)
+                if not use_registration:
+                    self.view.show_error("Motion correction failed. Proceeding without it.")
+            produced = bool(self._show_temperature_result(
+                original_temperature,
+                apply_gaussian,
+                apply_b0_correction,
+                use_registration,
+            ))
+        finally:
+            commit(self.view, Event.MOTION_SETTLED, produced_temperature=produced)
 
     def _accept_registration(self, result):
         if result.status == "failed":
@@ -390,7 +492,10 @@ class ThermometryController:
             self.view.show_error(f"Error in motion correction: {result.message}")
             return False
         self.model.registration_result = result
-        self.view.update_status(self._registration_status(result))
+        level = (
+            LogLevel.WARNING if result.status == "warning" else LogLevel.INFO
+        )
+        self.view.update_status(self._registration_status(result), level=level)
         return True
 
     def _ensure_motion_job(self):
@@ -398,7 +503,9 @@ class ThermometryController:
             self._motion_job = BackgroundCall()
         if not hasattr(self, "_motion_cancelled"):
             self._motion_cancelled = False
+        if not hasattr(self, "_motion_dialog"):
             self._motion_dialog = None
+        if not hasattr(self, "_wait_cursor"):
             self._wait_cursor = False
 
     def _pixel_spacing(self):
@@ -427,6 +534,14 @@ class ThermometryController:
         )
 
     def _show_motion_dialog(self):
+        # A previous close() may have left the dialog open.  Close that
+        # one before replacing the reference.  If it still will not
+        # close, keep it: assigning a new dialog would orphan it.
+        self._close_motion_dialog(log=True)
+        if getattr(self, "_motion_dialog", None) is not None:
+            raise DialogStillOpen(
+                "Could not close the previous motion correction dialog"
+            )
         parent = self.view if isinstance(self.view, QWidget) else None
         dialog = QProgressDialog(
             "Applying motion correction...",
@@ -448,22 +563,35 @@ class ThermometryController:
         self._motion_dialog = dialog
 
     def _cancel_motion_correction(self):
-        self._motion_cancelled = True
-        # The worker may still be inside SimpleITK.  Bump the generation so
-        # its late callback cannot apply the warp after the dialog is gone.
-        self._motion_generation = getattr(self, "_motion_generation", 0) + 1
-        self._close_motion_dialog()
-        self._restore_cursor()
-        self._set_calc_button_enabled(True)
-        if hasattr(self.view, "update_status"):
-            self.view.update_status("Cancelling motion correction...")
+        """Drop the in-flight warp and leave the motion phase.
 
-    def _close_motion_dialog(self):
-        dialog = getattr(self, "_motion_dialog", None)
-        self._motion_dialog = None
-        if dialog is not None:
-            dialog.blockSignals(True)
-            dialog.close()
+        The worker thread may still be inside SimpleITK.  The phase returns
+        to an idle one immediately so Calculate is enabled, but a second
+        motion start is still refused while ``_motion_job.running()`` is
+        true.  Bumping the generation makes that late callback a no-op: it
+        does not settle again and does not change the phase.
+        """
+        self._motion_cancelled = True
+        self._motion_generation = getattr(self, "_motion_generation", 0) + 1
+        try:
+            self._close_motion_dialog()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        try:
+            self._restore_cursor()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        commit(self.view, Event.MOTION_SETTLED, produced_temperature=False)
+        if hasattr(self.view, "update_status"):
+            self.view.update_status(
+                "Cancelling motion correction...",
+                level=LogLevel.DEBUG,
+            )
+
+    def _close_motion_dialog(self, log=True):
+        return dismiss_dialog(self, "_motion_dialog", log=log)
 
     def _set_wait_cursor(self):
         if QApplication.instance() is None:
@@ -478,16 +606,34 @@ class ThermometryController:
             QApplication.restoreOverrideCursor()
         self._wait_cursor = False
 
-    def _set_calc_button_enabled(self, enabled):
-        button = getattr(self.view, "calc_button", None)
-        if button is not None:
-            button.setEnabled(enabled)
-        
     def reset_data(self):
-        """Handle reset request."""
+        """Clear the two-frame study.  Refused while a job still owns the phase.
+
+        Reset is a transition to EMPTY, and only after ``clear_data``
+        returns.  A failed clear leaves the phase where it was.  If the
+        phase changes after the clear and before RESET is committed, the
+        two-frame buffers are already empty and that miss is reported.
+
+        This does not drop the loaded sequence paths, ``temperature_sequence``,
+        or the frame-count hint.  Generate Cinema can still play that series.
+        Save and ROI actions are not phase-gated; they read the model as it is.
+        """
+        if not allows(current_state(self.view), Event.RESET):
+            reason = block_reason(current_state(self.view), Action.RESET)
+            if reason:
+                self.view.show_error(reason)
+            return
         self.model.clear_data()
-        self.view.reset_ui()
-        self.view.update_status("All data reset")
+        started = commit(self.view, Event.RESET)
+        if not started.applied:
+            self.view.show_error(
+                "Reset cleared the two-frame data, but the phase had already "
+                "changed. The window was not reset."
+            )
+            return
+        if hasattr(self.view, "reset_ui"):
+            self.view.reset_ui()
+        self.view.update_status("All data reset", level=LogLevel.INFO)
         
     def save_temperature_map(self, file_path):
         """Handle saving temperature map as image."""
@@ -497,7 +643,10 @@ class ThermometryController:
             
         success = self.model.save_temperature_jpg(file_path)
         if success:
-            self.view.update_status(f"Temperature map saved to {file_path}")
+            self.view.update_status(
+                f"Temperature map saved to {file_path}",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to save temperature map")
             
@@ -514,7 +663,10 @@ class ThermometryController:
             success = self.model.save_temperature_data(file_path)
             
         if success:
-            self.view.update_status(f"Temperature data saved to {file_path}")
+            self.view.update_status(
+                f"Temperature data saved to {file_path}",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to save temperature data")
     
@@ -585,7 +737,10 @@ class ThermometryController:
         stats = self.model.get_roi_stats(mask)
         if stats:
             self.view.update_roi_stats(stats)
-            self.view.update_status(f"ROI statistics: {stats['average']:.2f}°C ± {stats['std_dev']:.2f}°C")
+            self.view.update_status(
+                f"ROI statistics: {stats['average']:.2f}°C ± {stats['std_dev']:.2f}°C",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error("Failed to calculate ROI statistics")
             
@@ -605,7 +760,10 @@ class ThermometryController:
                 f.write(f"Maximum Temperature: {stats['max']:.2f}°C\n")
                 f.write(f"Number of Pixels: {stats['count']}\n")
                 
-            self.view.update_status(f"ROI statistics saved to {file_path}")
+            self.view.update_status(
+                f"ROI statistics saved to {file_path}",
+                level=LogLevel.INFO,
+            )
             return True
         except Exception as e:
             self.view.show_error(f"Failed to save ROI statistics: {str(e)}")
@@ -614,7 +772,10 @@ class ThermometryController:
     def save_roi_mask(self, name, points):
         """Save ROI to the model."""
         self.model.save_roi(name, points)
-        self.view.update_status(f"ROI '{name}' saved successfully")
+        self.view.update_status(
+            f"ROI '{name}' saved successfully",
+            level=LogLevel.INFO,
+        )
         
     def get_saved_rois(self):
         """Get list of saved ROIs and display them."""
@@ -625,7 +786,10 @@ class ThermometryController:
         """Load ROI from the model."""
         success = self.model.load_roi(name)
         if success:
-            self.view.update_status(f"ROI '{name}' loaded successfully")
+            self.view.update_status(
+                f"ROI '{name}' loaded successfully",
+                level=LogLevel.INFO,
+            )
         else:
             self.view.show_error(f"Failed to load ROI '{name}'")
 
@@ -644,11 +808,13 @@ class ThermometryController:
         and the next volume as the comparison.  Cinema keeps every sequence
         frame, time-sorted, and its first frame is the reference.
         """
-        if self.view.sequence_busy:
-            self.view.show_error(
-                "A temperature sequence is already running. "
-                "Wait for it to finish or cancel it before loading another sequence."
-            )
+        if role == "baseline":
+            load_action = Action.LOAD_BASELINE
+        elif role == "sequence":
+            load_action = Action.LOAD_SEQUENCE
+        else:
+            load_action = None
+        if load_action is not None and refuse(self.view, load_action):
             return
         if not folder_paths:
             return
@@ -675,18 +841,28 @@ class ThermometryController:
         if result.problems:
             self.view.show_error("Could not identify image type:\n" + "\n".join(result.problems))
         if result.missing:
-            self.view.update_status("Not found: " + ", ".join(result.missing))
+            self.view.update_status(
+                "Not found: " + ", ".join(result.missing),
+                level=LogLevel.WARNING,
+            )
         if result.skipped:
             self.view.update_status(
-                "Skipped unreadable: " + ", ".join(result.skipped)
+                "Skipped unreadable: " + ", ".join(result.skipped),
+                level=LogLevel.WARNING,
             )
         for kind, message in result.notes:
             if kind == "family":
-                self.view.update_status("Loaded data type: " + message)
+                self.view.update_status(
+                    "Loaded data type: " + message,
+                    level=LogLevel.INFO,
+                )
             elif kind == "baseline":
-                self.view.update_status(message)
+                self.view.update_status(message, level=LogLevel.WARNING)
             else:
-                self.view.update_status("Skipped: " + message)
+                self.view.update_status(
+                    "Skipped: " + message,
+                    level=LogLevel.WARNING,
+                )
         if (
             not result.real_sources
             and not result.imag_sources
@@ -718,7 +894,7 @@ class ThermometryController:
                 imag_count,
                 len(result.b0_paths),
                 family=result.family,
-            ))
+            ), level=LogLevel.INFO)
             return
 
         real_count = len(self.view.all_real_files)
@@ -734,7 +910,7 @@ class ThermometryController:
             cinema=True,
             family=result.family,
         )
-        self.view.update_status(stored)
+        self.view.update_status(stored, level=LogLevel.INFO)
 
     def _apply_two_frame(self):
         """Point the two-frame buffers at the imported first frames.
@@ -767,6 +943,16 @@ class ThermometryController:
         self._load_or_clear(self.load_imag1, reference_imag, "imag1")
         self._load_or_clear(self.load_real2, moving_real, "real2")
         self._load_or_clear(self.load_imag2, moving_imag, "imag2")
+        images_ready = (
+            self.model.real1 is not None
+            and self.model.imag1 is not None
+            and self.model.real2 is not None
+            and self.model.imag2 is not None
+        )
+        commit(
+            self.view,
+            Event.DATA_LOADED if images_ready else Event.DATA_INCOMPLETE,
+        )
         missing = []
         if self.model.real1 is None:
             missing.append("real reference")
@@ -780,7 +966,8 @@ class ThermometryController:
             self.view.update_status(
                 "Two-frame temperature is incomplete (missing: "
                 + ", ".join(missing)
-                + "). Previous frames were cleared."
+                + "). Previous frames were cleared.",
+                level=LogLevel.WARNING,
             )
 
     def _load_or_clear(self, loader, source, attr):
