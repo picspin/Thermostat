@@ -921,14 +921,14 @@ class ThermometryView(QMainWindow):
         # Drop only lines the pane was showing, from the top, and keep a
         # selection that sat in a line we kept. A full rewrite jumps the
         # cursor to the end on every later line once the cap stays full.
-        for old_level, _old_timestamp, _old_message in dropped:
+        for old_level, old_timestamp, old_message in dropped:
             if old_level >= threshold:
-                self._drop_first_visible_line()
+                self._drop_rendered_prefix(
+                    self._format_log_line(old_level, old_timestamp, old_message)
+                )
         if level < threshold:
             return
-        self._append_log_line(
-            f"[{timestamp}] {LogLevel.name(level)}: {message}"
-        )
+        self._append_log_line(self._format_log_line(level, timestamp, message))
 
     def _append_log_line(self, line):
         """Add one visible line without wiping a selection in the middle."""
@@ -955,14 +955,31 @@ class ThermometryView(QMainWindow):
             area.setTextCursor(restored)
         area.setVisible(True)
 
-    def _drop_first_visible_line(self):
-        """Remove the oldest visible line and shift a selection below it."""
+    def _format_log_line(self, level, timestamp, message):
+        return f"[{timestamp}] {LogLevel.name(level)}: {message}"
+
+    def _drop_rendered_prefix(self, rendered):
+        """Remove one whole log record, including any newlines inside it.
+
+        A record such as an error with several problem lines is one entry.
+        Cutting at the first newline would leave the rest of that record
+        in the pane after ``_log_records`` has already forgotten it.
+
+        A selection that stays inside a record we kept is shifted by the
+        same number of characters. A selection that crossed into the
+        dropped record collapses to a caret at the end that was kept, so
+        it does not grow to cover the start of the next record.
+        """
         area = self.log_area
         plain = area.toPlainText()
         if not plain:
             return
-        cut = plain.find("\n")
-        remove = len(plain) if cut < 0 else cut + 1
+        if not plain.startswith(rendered):
+            self._refresh_log()
+            return
+        remove = len(rendered)
+        if len(plain) > remove and plain[remove] == "\n":
+            remove += 1
         cursor = area.textCursor()
         anchor = cursor.anchor()
         position = cursor.position()
@@ -971,12 +988,20 @@ class ThermometryView(QMainWindow):
         writer.setPosition(remove, QTextCursor.KeepAnchor)
         writer.removeSelectedText()
 
-        def shift(pos):
-            return max(0, pos - remove)
+        def kept(pos):
+            if pos >= remove:
+                return pos - remove
+            return None
 
+        start = kept(min(anchor, position))
+        end = kept(max(anchor, position))
+        if start is None and end is None:
+            start = end = 0
+        elif start is None:
+            start = end
+        elif end is None:
+            end = start
         restored = area.textCursor()
-        start = shift(min(anchor, position))
-        end = shift(max(anchor, position))
         restored.setPosition(start)
         restored.setPosition(end, QTextCursor.KeepAnchor)
         area.setTextCursor(restored)

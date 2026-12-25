@@ -439,6 +439,75 @@ def test_log_drops_lines_past_the_cap(monkeypatch):
         _QT_APP.processEvents()
 
 
+def test_a_multiline_record_is_dropped_as_a_whole(monkeypatch):
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.LOG_RECORD_LIMIT",
+        2,
+    )
+    view = ThermometryView()
+    try:
+        _show(view, 800, 600)
+        view.show_error("Could not identify image type:\nproblem A")
+        view.update_status("kept", level=LogLevel.INFO)
+        view.update_status("next", level=LogLevel.INFO)
+        text = view.log_area.toPlainText()
+        assert "problem A" not in text
+        assert "Could not identify" not in text
+        assert "kept" in text
+        assert "next" in text
+        assert [item[2] for item in view._log_records] == ["kept", "next"]
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_a_selection_that_crosses_a_dropped_record_does_not_grow(monkeypatch):
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.LOG_RECORD_LIMIT",
+        2,
+    )
+    view = ThermometryView()
+    try:
+        _show(view, 800, 600)
+        view.update_status("drop-me", level=LogLevel.INFO)
+        view.update_status("kept", level=LogLevel.INFO)
+        plain = view.log_area.toPlainText()
+        kept_at = plain.index("kept")
+        cursor = view.log_area.textCursor()
+        cursor.setPosition(2)
+        cursor.setPosition(kept_at + 2, QTextCursor.KeepAnchor)
+        view.log_area.setTextCursor(cursor)
+        view.update_status("next", level=LogLevel.INFO)
+        text = view.log_area.toPlainText()
+        caret = view.log_area.textCursor()
+        assert caret.selectedText() == ""
+        assert text[caret.position():].startswith("pt")
+        assert "drop-me" not in text
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_dropping_a_hidden_debug_line_keeps_the_info_line(monkeypatch):
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.LOG_RECORD_LIMIT",
+        2,
+    )
+    view = ThermometryView()
+    try:
+        _show(view, 800, 600)
+        view.update_status("hidden", level=LogLevel.DEBUG)
+        view.update_status("visible", level=LogLevel.INFO)
+        view.update_status("also", level=LogLevel.INFO)
+        text = view.log_area.toPlainText()
+        assert text.index("visible") < text.index("also")
+        assert "hidden" not in text
+        assert [item[2] for item in view._log_records] == ["visible", "also"]
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
 def test_missing_stylesheet_does_not_stop_startup(monkeypatch):
     monkeypatch.setattr(
         "mvc.views.thermometry_view.load_stylesheet",
