@@ -1056,6 +1056,30 @@ def test_a_far_extra_echo_is_not_called_uncombined(tmp_path):
     assert "not combined" not in notes
 
 
+def test_far_different_echo_numbers_are_not_called_uncombined(tmp_path):
+    folder = Path(tmp_path)
+    _real_imag_echo(folder, "e1", 1, 10.0, "100000")
+    _real_imag_echo(folder, "e2", 2, 12.0, "100000.10")
+    _real_imag_echo(folder, "echo3", 3, 14.0, "100140")
+    _real_imag_echo(folder, "echo4", 4, 16.0, "100320")
+
+    result = import_sequences([str(folder)])
+
+    assert len(result.real_sources) == 3
+    notes = " ".join(message for _, message in result.notes)
+    assert "not combined" not in notes
+
+    apart = Path(tmp_path) / "apart"
+    apart.mkdir()
+    _real_imag_echo(apart, "only1", 1, 10.0, "100000")
+    _real_imag_echo(apart, "only2", 2, 12.0, "100140")
+    distant = import_sequences([str(apart)])
+    assert len(distant.real_sources) == 2
+    distant_notes = " ".join(message for _, message in distant.notes)
+    assert "not combined" not in distant_notes
+    assert "Single-echo" in distant_notes
+
+
 def test_echoes_more_than_one_second_apart_stay_split_and_are_noted(tmp_path):
     folder = Path(tmp_path)
     _real_imag_echo(folder, "e1", 1, 10.0, "100000")

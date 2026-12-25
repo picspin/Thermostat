@@ -492,11 +492,12 @@ def _echo_join_gap(group, pair, identity, clock):
 def _echo_gap_warnings(groups):
     """Note echoes that stayed split because their clocks were too far apart.
 
-    Two leftovers with different echo numbers on the same slice are enough
-    when nothing collapsed.  Next to a group that did collapse, only a
-    different echo number within ``_ECHO_ORPHAN_WARN_S`` is a near miss.
-    A later dynamic that repeats an echo number already in that group is
-    an ordinary time point and is not warned about.
+    A different echo number is a near miss only when it is farther than the
+    1 s collapse window and no farther than ``_ECHO_ORPHAN_WARN_S``.  That
+    applies both next to a group that did collapse and when nothing
+    collapsed.  Echoes minutes apart are separate frames and are not
+    warned about.  A later dynamic that repeats an echo number already in
+    a collapsed group is an ordinary time point.
     """
 
     by_slice = {}
@@ -541,7 +542,8 @@ def _echo_gap_warnings(groups):
         for previous, current in zip(ordered, ordered[1:]):
             if previous[1] == current[1]:
                 continue
-            if current[2] - previous[3] > _ECHO_GROUP_TOLERANCE_S:
+            gap = current[2] - previous[3]
+            if _ECHO_GROUP_TOLERANCE_S < gap <= _ECHO_ORPHAN_WARN_S:
                 return [_echo_split_warning()]
     return []
 
@@ -560,9 +562,11 @@ def _echo_split_warning():
     return (
         "echo",
         "Multi-echo files were not combined: AcquisitionTime differs "
-        f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s on the same slice. "
+        f"by more than {_ECHO_GROUP_TOLERANCE_S:g} s and at most "
+        f"{_ECHO_ORPHAN_WARN_S:g} s on the same slice. "
         "They stay separate Cinema frames, and water–fat calibration "
-        "stays off until the echoes share a time point.",
+        "stays off until the echoes share a time point. "
+        "Echoes farther apart are left separate without this note.",
     )
 
 
