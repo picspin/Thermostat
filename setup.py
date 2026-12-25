@@ -12,7 +12,7 @@ setup(
     install_requires=[
         "numpy>=1.20.0",
         "matplotlib>=3.4.0",
-        "PyQt5>=5.15.0",
+        "PyQt5>=5.15.2,<5.15.12",
         "pydicom>=2.3.0",
         "SimpleITK>=2.1.0",
         "scikit-image>=0.18.0",
