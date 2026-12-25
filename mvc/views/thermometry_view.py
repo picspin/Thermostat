@@ -911,15 +911,20 @@ class ThermometryView(QMainWindow):
         if getattr(self, "_log_records", None) is None:
             self._log_records = []
         self._log_records.append((int(level), timestamp, message))
-        overflow = len(self._log_records) > LOG_RECORD_LIMIT
-        if overflow:
-            del self._log_records[: len(self._log_records) - LOG_RECORD_LIMIT]
-            self._refresh_log()
-            return
-        if level < self._log_threshold():
-            return
+        dropped = []
+        while len(self._log_records) > LOG_RECORD_LIMIT:
+            dropped.append(self._log_records.pop(0))
         area = getattr(self, "log_area", None)
         if area is None:
+            return
+        threshold = self._log_threshold()
+        # Drop only lines the pane was showing, from the top, and keep a
+        # selection that sat in a line we kept. A full rewrite jumps the
+        # cursor to the end on every later line once the cap stays full.
+        for old_level, _old_timestamp, _old_message in dropped:
+            if old_level >= threshold:
+                self._drop_first_visible_line()
+        if level < threshold:
             return
         self._append_log_line(
             f"[{timestamp}] {LogLevel.name(level)}: {message}"
@@ -949,6 +954,34 @@ class ThermometryView(QMainWindow):
             restored.setPosition(max(anchor, position), QTextCursor.KeepAnchor)
             area.setTextCursor(restored)
         area.setVisible(True)
+
+    def _drop_first_visible_line(self):
+        """Remove the oldest visible line and shift a selection below it."""
+        area = self.log_area
+        plain = area.toPlainText()
+        if not plain:
+            return
+        cut = plain.find("\n")
+        remove = len(plain) if cut < 0 else cut + 1
+        cursor = area.textCursor()
+        anchor = cursor.anchor()
+        position = cursor.position()
+        writer = QTextCursor(area.document())
+        writer.setPosition(0)
+        writer.setPosition(remove, QTextCursor.KeepAnchor)
+        writer.removeSelectedText()
+
+        def shift(pos):
+            return max(0, pos - remove)
+
+        restored = area.textCursor()
+        start = shift(min(anchor, position))
+        end = shift(max(anchor, position))
+        restored.setPosition(start)
+        restored.setPosition(end, QTextCursor.KeepAnchor)
+        area.setTextCursor(restored)
+        if not area.toPlainText():
+            area.setVisible(False)
 
     def _refresh_log(self):
         """Rebuild the pane after the filter changes or old lines are dropped."""

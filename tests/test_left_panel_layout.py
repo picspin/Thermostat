@@ -6,7 +6,9 @@ Uses the offscreen Qt platform from conftest.py. No visible display server.
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QAction,
@@ -413,16 +415,25 @@ def test_log_append_keeps_a_cursor_and_reset_drops_old_lines():
 def test_log_drops_lines_past_the_cap(monkeypatch):
     monkeypatch.setattr(
         "mvc.views.thermometry_view.LOG_RECORD_LIMIT",
-        2,
+        3,
     )
     assert LOG_RECORD_LIMIT == 400
     view = ThermometryView()
     try:
+        _show(view, 800, 600)
         view.update_status("one", level=LogLevel.INFO)
         view.update_status("two", level=LogLevel.INFO)
         view.update_status("three", level=LogLevel.INFO)
-        assert [item[2] for item in view._log_records] == ["two", "three"]
+        plain = view.log_area.toPlainText()
+        marker = plain.index("two")
+        cursor = view.log_area.textCursor()
+        cursor.setPosition(marker)
+        cursor.setPosition(marker + 3, QTextCursor.KeepAnchor)
+        view.log_area.setTextCursor(cursor)
+        view.update_status("four", level=LogLevel.INFO)
+        assert [item[2] for item in view._log_records] == ["two", "three", "four"]
         assert "one" not in view.log_area.toPlainText()
+        assert view.log_area.textCursor().selectedText() == "two"
     finally:
         view.close()
         _QT_APP.processEvents()
@@ -439,6 +450,56 @@ def test_missing_stylesheet_does_not_stop_startup(monkeypatch):
     finally:
         view.close()
         _QT_APP.processEvents()
+
+
+def test_scan_and_auto_window_are_debug_logs(monkeypatch):
+    view = ThermometryView()
+    try:
+        _show(view, 800, 600)
+
+        class _Dialog:
+            def __init__(self, *_args, **_kwargs):
+                return None
+
+            def exec_(self):
+                from PyQt5.QtWidgets import QDialog
+
+                return QDialog.Accepted
+
+            def get_selected_folders(self):
+                return ["/tmp/scan"]
+
+            def component_pair(self):
+                return None
+
+        monkeypatch.setattr(
+            "mvc.views.thermometry_view.FolderSelectionDialog",
+            _Dialog,
+        )
+        view._choose_sequence_import("sequence")
+        view.temperature_map = np.ones((4, 4))
+        view.on_auto_window_level()
+        logged = {(level, message) for level, _timestamp, message in view._log_records}
+        assert (LogLevel.DEBUG, "Scanning 1 path(s) for DICOM and NIfTI...") in logged
+        assert any(
+            level == LogLevel.DEBUG and message.startswith("Auto window:")
+            for level, message in logged
+        )
+    finally:
+        view.close()
+        _QT_APP.processEvents()
+
+
+def test_load_stylesheet_is_empty_when_the_file_is_missing(monkeypatch, tmp_path, capsys):
+    missing = tmp_path / "absent.qss"
+    monkeypatch.setattr(
+        "mvc.views.thermometry_view.stylesheet_path",
+        lambda: str(missing),
+    )
+    assert load_stylesheet() == ""
+    captured = capsys.readouterr().out
+    assert "Stylesheet not found" in captured
+    assert str(missing) in captured
 
 
 def test_stylesheet_path_and_package_data():

@@ -278,6 +278,12 @@ def test_motion_progress_stays_non_modal(monkeypatch):
     assert controller._motion_dialog is None
     assert dialog.closed is True
     assert any("Cancelling motion correction" in message for message in controller.view.statuses)
+    cancel_at = next(
+        index
+        for index, message in enumerate(controller.view.statuses)
+        if "Cancelling motion correction" in message
+    )
+    assert controller.view.log_levels[cancel_at] == LogLevel.DEBUG
 
 
 class _Widget:
@@ -425,6 +431,12 @@ def test_cinema_progress_stays_non_modal_and_keeps_cancel(monkeypatch):
     cancel = next(widget for widget in _Widget.created if widget.text == "Cancel")
     cancel.clicked.slots[0]()
     assert controller._cinema_stop.is_set()
+    generated_at = next(
+        index
+        for index, message in enumerate(view.statuses)
+        if message == "Generating temperature map sequence..."
+    )
+    assert view.log_levels[generated_at] == LogLevel.DEBUG
 
 
 def test_cinema_names_a_missing_kind_without_opening_a_dialog():
@@ -483,6 +495,28 @@ def test_thermostat_curve_returns_while_non_modal(monkeypatch):
     controller._thermostat_dialog.close()
     assert controller.thermostat_model.cleared == 1
     assert controller._thermostat_dialog is None
+
+    controller.thermostat_model.save_temperature_curve_data = lambda _path: True
+    import mvc.controllers.advanced_features_controller as features
+
+    monkeypatch.setattr(
+        features.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: ("curve.csv", "csv"),
+    )
+    # The dialog was closed above, which drops the model. Reopen and save.
+    controller.thermostat_model.temperature_curve_data = {"kept": True}
+    controller.show_thermostat_dialog(curve)
+    save = next(
+        widget for widget in reversed(_Widget.created) if widget.text == "Save Data"
+    )
+    save.clicked.slots[0]()
+    saved_at = next(
+        index
+        for index, message in enumerate(view.statuses)
+        if message == "Temperature curve data saved to curve.csv"
+    )
+    assert view.log_levels[saved_at] == LogLevel.INFO
 
 
 class _Button:
@@ -1616,6 +1650,27 @@ def test_show_cinema_dialog_closes_a_leftover_before_the_player(monkeypatch):
     assert cinema._cinema_dialog.visible is True
     assert cinema._cinema_dialog.title == "Temperature Map Cinema"
 
+    class _Saved:
+        def save_sequence_video(self, *_args, **_kwargs):
+            return True
+
+    cinema.cinema_model = _Saved()
+    monkeypatch.setattr(
+        features.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: ("out.mp4", "mp4"),
+    )
+    save = next(
+        widget for widget in reversed(_Widget.created) if widget.text == "Save Video"
+    )
+    save.clicked.slots[0]()
+    saved_at = next(
+        index
+        for index, message in enumerate(view.statuses)
+        if message == "Video saved to out.mp4"
+    )
+    assert view.log_levels[saved_at] == LogLevel.INFO
+
 
 def test_a_cinema_start_closes_a_leftover_dialog_then_opens_one(monkeypatch):
     _install_widget_fakes(monkeypatch)
@@ -1734,3 +1789,9 @@ def test_cancel_still_reports_when_the_dialog_close_fails():
     assert view.calc_button.enabled is True
     assert thermo._wait_cursor is False
     assert any("Cancelling motion correction" in item for item in view.statuses)
+    cancel_at = next(
+        index
+        for index, message in enumerate(view.statuses)
+        if "Cancelling motion correction" in message
+    )
+    assert view.log_levels[cancel_at] == LogLevel.DEBUG

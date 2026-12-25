@@ -295,6 +295,41 @@ def test_a_saved_map_is_logged_at_info():
     assert view.levels[-1] == LogLevel.INFO
 
 
+def test_roi_results_are_logged_at_info(tmp_path):
+    controller, model, view, _ = _controller(_result())
+    model.save_roi = lambda _name, _points: None
+    model.load_roi = lambda _name: True
+    model.get_roi_stats = lambda _mask: {
+        "average": 37.0,
+        "std_dev": 0.2,
+        "min": 36.0,
+        "max": 38.0,
+        "count": 4,
+    }
+
+    class _Roi:
+        mask = np.ones((2, 2), dtype=bool)
+        stats = {
+            "average": 37.0,
+            "std_dev": 0.2,
+            "min": 36.0,
+            "max": 38.0,
+            "count": 4,
+        }
+
+    view.roi_manager = _Roi()
+    view.update_roi_stats = lambda _stats: None
+    controller.save_roi_mask("liver", [(0, 0), (1, 0), (0, 1)])
+    controller.load_roi_mask("liver")
+    controller.calculate_roi_stats()
+    assert controller.save_roi_stats(str(tmp_path / "roi.txt")) is True
+    assert view.levels[-4:] == [LogLevel.INFO] * 4
+    assert "saved successfully" in view.statuses[-4]
+    assert "loaded successfully" in view.statuses[-3]
+    assert view.statuses[-2].startswith("ROI statistics:")
+    assert view.statuses[-1].startswith("ROI statistics saved to ")
+
+
 def test_head_body_part_selects_rigid_preset():
     controller, _, view, registrar = _controller(_result())
     controller.registration_config = RegistrationConfig.liver_respiratory()
